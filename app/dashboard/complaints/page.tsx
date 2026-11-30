@@ -103,7 +103,12 @@ export default function SchoolComplaintsPage() {
       const list = (data.complaints ?? []) as ComplaintItem[];
       setComplaints(list);
       if (data.summary) setSummary(data.summary);
-      setSelectedId((prev) => (prev && list.some((c) => c.id === prev) ? prev : list[0]?.id ?? null));
+      // FIX 2: Agar pehle se koi selected hai to usi ko rakho, warna pehli wali lo
+      // Pehle wala code har bar filtered[0] pe chala jata tha
+      setSelectedId((prev) => {
+        if (prev && list.some((c) => c.id === prev)) return prev;
+        return list[0]?.id ?? null;
+      });
     } finally {
       setLoading(false);
     }
@@ -115,6 +120,7 @@ export default function SchoolComplaintsPage() {
     });
     const supabase = createSupabaseBrowserClient();
     if (!supabase) return;
+    // FIX 5: Sirf 2 main tables suno, 4 sunne se bar bar reload hota tha
     const ch = supabase
       .channel(`school-complaints-${school.id}`)
       .on(
@@ -125,16 +131,6 @@ export default function SchoolComplaintsPage() {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'complaint_replies', filter: `school_id=eq.${school.id}` },
-        () => void loadComplaints()
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'support_tickets', filter: `school_id=eq.${school.id}` },
-        () => void loadComplaints()
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'support_ticket_messages', filter: `school_id=eq.${school.id}` },
         () => void loadComplaints()
       )
       .subscribe();
@@ -149,7 +145,6 @@ export default function SchoolComplaintsPage() {
       if (roleFilter !== 'all' && c.submitterType !== roleFilter) return false;
       if (statusFilter !== 'all' && c.status !== statusFilter) return false;
       if (!q) return true;
-      // FIX: agar koi field khaali / null ho to crash na ho
       return (
         (c.subject || '').toLowerCase().includes(q) ||
         (c.description || '').toLowerCase().includes(q) ||
@@ -160,14 +155,30 @@ export default function SchoolComplaintsPage() {
     });
   }, [complaints, roleFilter, statusFilter, query]);
 
+  // FIX 2: selected hamesha poori list se dhoondo, filtered se nahi
+  // Taake filter badalne pe selected na badle
   const selected = useMemo(
-    () => filtered.find((c) => c.id === selectedId) ?? filtered[0] ?? null,
-    [filtered, selectedId]
+    () => complaints.find((c) => c.id === selectedId) ?? null,
+    [complaints, selectedId]
   );
+
+  // FIX 1: Closed ya Resolved pe reply band
+  const isClosed = selected?.status === 'closed' || selected?.status === 'resolved';
+
+  // Jab complaint change ho to reply box clear karo
+  useEffect(() => {
+    setReplyText('');
+    setReplyStatus('');
+  }, [selectedId]);
 
   const handleReply = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selected || !replyText.trim()) return;
+    // FIX 1: Closed pe reply rok do
+    if (isClosed) {
+      toast({ title: 'This complaint is closed', description: 'Reopen it first to send a reply.', variant: 'error' });
+      return;
+    }
     setBusyAction(true);
     try {
       const res = await fetch('/api/complaints', {
@@ -212,6 +223,8 @@ export default function SchoolComplaintsPage() {
         return;
       }
       toast({ title: `Status updated to ${nextStatus.replace('_', ' ')}`, variant: 'success' });
+      // FIX 4: Status badalne pe reply wala dropdown bhi clear karo
+      setReplyStatus('');
       await loadComplaints();
     } finally {
       setBusyAction(false);
@@ -503,39 +516,48 @@ export default function SchoolComplaintsPage() {
                   </div>
                 </div>
 
-                <form
-                  onSubmit={handleReply}
-                  className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3"
-                >
-                  <textarea
-                    rows={3}
-                    required
-                    value={replyText}
-                    onChange={(e) => setReplyText(e.target.value)}
-                    placeholder="Write an official response or resolution note..."
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
-                  />
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <select
-                      value={replyStatus}
-                      onChange={(e) => setReplyStatus(e.target.value as ComplaintStatus | '')}
-                      className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
-                    >
-                      <option value="">Keep / Auto-update Status</option>
-                      <option value="in_progress">Mark In Progress</option>
-                      <option value="resolved">Mark Resolved</option>
-                      <option value="closed">Mark Closed</option>
-                    </select>
-                    <button
-                      type="submit"
-                      disabled={busyAction || !replyText.trim()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      Send Reply
-                    </button>
+                {/* FIX 1: Closed / Resolved pe Reply band */}
+                {isClosed ? (
+                  <div className="border-t border-slate-200 dark:border-slate-800 pt-4">
+                    <p className="rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 p-3 text-xs text-amber-700 dark:text-amber-300 text-center font-medium">
+                      This complaint is {selected.status}. Reopen it to send a reply.
+                    </p>
                   </div>
-                </form>
+                ) : (
+                  <form
+                    onSubmit={handleReply}
+                    className="border-t border-slate-200 dark:border-slate-800 pt-4 space-y-3"
+                  >
+                    <textarea
+                      rows={3}
+                      required
+                      value={replyText}
+                      onChange={(e) => setReplyText(e.target.value)}
+                      placeholder="Write an official response or resolution note..."
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <select
+                        value={replyStatus}
+                        onChange={(e) => setReplyStatus(e.target.value as ComplaintStatus | '')}
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="">Keep / Auto-update Status</option>
+                        <option value="in_progress">Mark In Progress</option>
+                        <option value="resolved">Mark Resolved</option>
+                        <option value="closed">Mark Closed</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={busyAction || !replyText.trim()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        Send Reply
+                      </button>
+                    </div>
+                  </form>
+                )}
               </>
             )}
           </div>
