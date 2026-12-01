@@ -57,12 +57,25 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const { month, daysInMonth } = getMonthDateRange(url.searchParams.get('month'));
 
-  const syncResult = await syncMonthlySalarySlipsForSchool({
-    db,
-    schoolId: context.school.id,
-    payrollMonth: month,
-    forceRecalculateUnpaid: true,
-  });
+  // AUTO: Page khulte hi attendance se salary auto-sync hogi
+  // ADDED: try/catch taake sync fail hone pe bhi page khali na ho, purani slips dikh jayen
+  let syncResult = {
+    createdCount: 0,
+    updatedCount: 0,
+    attendanceByTeacher: new Map(),
+    month,
+  } as Awaited<ReturnType<typeof syncMonthlySalarySlipsForSchool>>;
+  try {
+    syncResult = await syncMonthlySalarySlipsForSchool({
+      db,
+      schoolId: context.school.id,
+      payrollMonth: month,
+      forceRecalculateUnpaid: true,
+    });
+  } catch (err) {
+    console.error('Payroll auto-sync failed on GET:', err);
+    // Sync fail hone pe bhi neeche wali slips load hoti rahengi, page khali nahi hoga
+  }
 
   const [{ data: slipRows, error: slipErr }, { data: staffRows, error: staffErr }] = await Promise.all([
     db
