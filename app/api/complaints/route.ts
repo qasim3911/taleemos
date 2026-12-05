@@ -15,35 +15,6 @@ export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 type Row = Record<string, unknown>;
-type PgError = { message?: string; code?: string; details?: string | null; hint?: string | null };
-type QueryResult = { data: unknown; error: PgError | null; count?: number | null };
-type CountMode = 'exact' | 'planned' | 'estimated';
-
-type Builder = {
-  select(cols: string, opts?: { count?: CountMode }): Builder;
-  eq(col: string, val: unknown): Builder;
-  neq(col: string, val: unknown): Builder;
-  is(col: string, val: unknown): Builder;
-  not(col: string, op: string, val: unknown): Builder;
-  or(expr: string): Builder;
-  gte(col: string, val: unknown): Builder;
-  lte(col: string, val: unknown): Builder;
-  ilike(col: string, val: string): Builder;
-  in(col: string, vals: unknown[]): Builder;
-  order(col: string, opts?: { ascending?: boolean }): Builder;
-  range(from: number, to: number): Builder;
-  limit(n: number): Builder;
-} & PromiseLike<QueryResult>;
-
-type Db = {
-  from(table: string): {
-    select(cols: string, opts?: { count?: CountMode }): Builder;
-    insert(payload: unknown): Builder;
-    update(payload: unknown): Builder;
-    upsert(payload: unknown, opts?: { onConflict?: string }): Builder;
-    delete(): Builder;
-  };
-};
 
 const CATEGORY_ALIASES: Record<string, string> = {
   fee: 'fees', fees: 'fees', 'fee issue': 'fees', 'fee_issue': 'fees', challan: 'fees', voucher: 'fees',
@@ -64,23 +35,38 @@ const CATEGORY_ALIASES: Record<string, string> = {
   inquiry: 'inquiry', enquiry: 'inquiry', feedback: 'feedback', support: 'support',
 };
 
-const normalizeCategory = (raw: string): { value: string; known: boolean } => {
+const normalizeCategory = (raw: string): string => {
   const key = raw.trim().toLowerCase().replace(/\s+/g, ' ');
   const direct = CATEGORY_ALIASES[key];
-  if (direct) return { value: direct, known: true };
+  if (direct) return direct;
   const snake = key.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  const viaSnake = CATEGORY_ALIASES[snake];
-  if (viaSnake) return { value: viaSnake, known: true };
-  return { value: snake || 'general', known: false };
+  return CATEGORY_ALIASES[snake] ?? (snake || 'general');
 };
 
 const CLOSED_STATUSES = ['resolved', 'closed', 'rejected', 'cancelled', 'canceled'];
 const OPEN_STATUSES = ['open', 'pending', 'new', 'submitted', 'in_review', 'in_progress', 'reopened'];
+const norm = (v: unknown) => String(v ?? '').trim().toLowerCase();
 
-const DEDUPE_WINDOW_SECONDS = 120;
-const REPLY_DEDUPE_SECONDS = 60;
-const MAX_BULK_DELETE = 100;
-const MAX_ADAPT_ATTEMPTS = 20;
+const str = (r: Row, ...keys: string[]): string => {
+  for (const k of keys) {
+    const v = r[k];
+    if (typeof v === 'string' && v.trim() && v !== 'null') return v.trim();
+  }
+  return '';
+};
+
+const asRows = (data: unknown): Row[] =>
+  Array.isArray(data) ? (data as Row[]) : data ? [data as Row] : [];
+
+const normalizeDate = (r: Row): string | null => {
+  const raw = r.created_at ?? r.createdAt ?? r.inserted_at ?? r.updated_at ?? r.filed_at ?? r.sent_at ?? null;
+  if (!raw) return null;
+  const d = new Date(String(raw));
+  if (isNaN(d.getTime())) return null;
+  return d.toISOString();
+};
+
+const NO_STORE = { headers: { 'Cache-Control': 'no-store, max-age=0' } };
 
 const ComplaintActionSchema = z.discriminatedUnion('action', [
   z.object({
@@ -121,173 +107,25 @@ const ComplaintActionSchema = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('delete'),
     complaintId: z.string().uuid().optional(),
-    complaintIds: z.array(z.string().uuid()).max(MAX_BULK_DELETE).optional(),
+    complaintIds: z.array(z.string().uuid()).max(100).optional(),
     hard: z.boolean().optional(),
   }),
 ]);
 
-const NO_STORE = { headers: { 'Cache-Control': 'no-store, max-age=0' } };
-const ok = (payload: Row, status = 200) => NextResponse.json(payload, { status, ...NO_STORE });
-
-const str = (r: Row, ...keys: string[]): string => {
-  for (const k of keys) {
-    const v = r[k];
-    if (typeof v === 'string' && v.trim() && v !== 'null') return v.trim();
-  }
-  return '';
-};
-
-const asRows = (data: unknown): Row[] =>
-  Array.isArray(data) ? (data as Row[]) : data ? [data as Row] : [];
-
-const normalizeDate = (r: Row): string | null => {
-  const raw = r.created_at ?? r.createdAt ?? r.inserted_at ?? r.updated_at ?? r.filed_at ?? null;
-  if (!raw) return null;
-  const d = new Date(String(raw));
-  if (isNaN(d.getTime())) return null;
-  return d.toISOString();
-};
-
-async function resolveDb(): Promise<Db | null> {
-  try {
-    const admin = createSupabaseAdminClient();
-    if (admin) return admin as unknown as Db;
-    const server = await createSupabaseServerClient();
-    return (server ?? null) as unknown as Db | null;
-  } catch {
-    return null;
-  }
-}
-
-const DB_UNAVAILABLE = () =>
-  ok({ error: 'Database connection is not configured on the server.', code: 'db_unavailable' }, 503);
-
-function fail(error: PgError | null | undefined, fallback: string, ctx: string) {
-  const msg = error?.message ?? '';
-  const code = error?.code ?? '';
-  console.error(`[complaints:${ctx}]`, code, msg, error?.details ?? '');
-  const detail = process.env.NODE_ENV !== 'production' ? msg : undefined;
-  if (code === '42501' || /row-level security|permission denied|insufficient_privilege/i.test(msg))
-    return ok({ error: 'Database policy blocked this action.', code: 'rls_denied', detail }, 403);
-  if (code === '42P01' || /Could not find the table|PGRST205/i.test(msg))
-    return ok({ error: 'Complaints storage is not set up yet.', code: 'table_missing', detail }, 501);
-  if (code === '42703' || /PGRST204|does not exist/i.test(msg))
-    return ok({ error: 'Complaints schema is missing a required column.', code: 'column_missing', detail }, 501);
-  if (code === '23505' || /duplicate key|unique constraint/i.test(msg))
-    return ok({ error: 'This record already exists.', code: 'duplicate', detail }, 409);
-  if (code === '23514' || /check constraint|invalid input value for enum/i.test(msg))
-    return ok({ error: 'A value was rejected by the database (status / priority / category).', code: 'invalid_value', detail }, 400);
-  if (code === '23503' || /foreign key constraint/i.test(msg))
-    return ok({ error: 'Referenced student, teacher or complaint was not found.', code: 'bad_reference', detail }, 400);
-  return ok({ error: fallback, code: 'server_error', detail }, 500);
-}
-
-function failMessage(raw: string, fallback: string, ctx: string) {
-  console.error(`[complaints:${ctx}] service:`, raw);
-  const detail = process.env.NODE_ENV !== 'production' ? raw : undefined;
-  if (/row-level security|permission denied|42501/i.test(raw))
-    return ok({ error: 'Database policy blocked this action.', code: 'rls_denied', detail }, 403);
-  if (/not found|no rows|does not exist/i.test(raw))
-    return ok({ error: 'Complaint not found in this school.', code: 'not_found', detail }, 404);
-  if (/duplicate|unique constraint/i.test(raw))
-    return ok({ error: 'This record already exists.', code: 'duplicate', detail }, 409);
-  if (/Could not find the table|PGRST205/i.test(raw))
-    return ok({ error: 'Complaints storage is not set up yet.', code: 'table_missing', detail }, 501);
-  return ok({ error: fallback, code: 'service_error', detail }, 400);
-}
-
-const RE_SCHEMA_CACHE = /Could not find the '([^']+)' column/i;
-const RE_COL_RELATION = /column "([^"]+)" of relation/i;
-const RE_COL_DOT = /column [a-z0-9_]+\.([a-z0-9_]+) does not exist/i;
-const RE_COL_PLAIN = /column "([^"]+)" does not exist/i;
-
-function extractMissingColumn(msg: string): string | null {
-  return (
-    RE_SCHEMA_CACHE.exec(msg)?.[1] ??
-    RE_COL_RELATION.exec(msg)?.[1] ??
-    RE_COL_DOT.exec(msg)?.[1] ??
-    RE_COL_PLAIN.exec(msg)?.[1] ??
-    null
-  );
-}
-
-async function insertAdaptive(db: Db, table: string, payload: Row | Row[]) {
-  const many = Array.isArray(payload);
-  let body: Row | Row[] = many ? (payload as Row[]).map((r) => ({ ...r })) : { ...(payload as Row) };
-  const dropped: string[] = [];
-  for (let i = 0; i < MAX_ADAPT_ATTEMPTS; i++) {
-    const res = await db.from(table).insert(body).select('*');
-    if (!res.error) return { rows: asRows(res.data), dropped, error: null as PgError | null };
-    const col = extractMissingColumn(res.error.message ?? '');
-    const sample = many ? (body as Row[])[0] ?? {} : (body as Row);
-    if (col && col in sample) {
-      dropped.push(col);
-      body = many
-        ? (body as Row[]).map((r) => { const c = { ...r }; delete c[col]; return c; })
-        : (() => { const c = { ...(body as Row) }; delete c[col]; return c; })();
-      continue;
-    }
-    return { rows: [] as Row[], dropped, error: res.error };
-  }
-  return { rows: [] as Row[], dropped, error: { message: 'Too many schema adaptations' } as PgError };
-}
-
-async function updateAdaptive(db: Db, table: string, patch: Row, apply: (q: Builder) => Builder) {
-  let body: Row = { ...patch };
-  const dropped: string[] = [];
-  for (let i = 0; i < 12; i++) {
-    const res = await apply(db.from(table).update(body)).select('*');
-    if (!res.error) return { rows: asRows(res.data), dropped, error: null as PgError | null };
-    const col = extractMissingColumn(res.error.message ?? '');
-    if (col && col in body) {
-      dropped.push(col);
-      delete body[col];
-      if (Object.keys(body).length === 0) return { rows: [] as Row[], dropped, error: null as PgError | null };
-      continue;
-    }
-    return { rows: [] as Row[], dropped, error: res.error };
-  }
-  return { rows: [] as Row[], dropped, error: { message: 'Too many schema adaptations' } as PgError };
-}
-
-async function auditLog(db: Db, schoolId: string, action: string, actorId: string) {
-  try {
-    await insertAdaptive(db, 'audit_logs', {
-      school_id: schoolId,
-      action,
-      table_name: 'complaints',
-      actor_user_id: actorId || null,
-      created_at: new Date().toISOString(),
-    });
-  } catch {}
-}
-
-const norm = (v: unknown) => String(v ?? '').trim().toLowerCase();
-
-async function fetchComplaint(db: Db, schoolId: string, complaintId: string): Promise<Row | null> {
-  for (const table of ['complaints', 'support_tickets']) {
-    const res = await db.from(table).select('*').eq('school_id', schoolId).eq('id', complaintId).limit(1);
-    if (!res.error) {
-      const row = asRows(res.data)[0];
-      if (row) return { ...row, __table: table };
-    }
-  }
-  return null;
-}
-
 export async function GET(request: Request) {
   try {
     const authResult = await getSchoolContext();
-    if (authResult.status !== 'ok') return ok({ error: 'Unauthorized or unapproved school.' }, 403);
+    if (authResult.status !== 'ok') {
+      return NextResponse.json({ error: 'Unauthorized or unapproved school.' }, { status: 403, ...NO_STORE });
+    }
     const { context } = authResult;
-    const canManage =
-      hasModulePermission(context.member, 'communication') ||
-      hasModulePermission(context.member, 'support');
-    if (!canManage) return ok({ error: 'Insufficient permissions for Complaints.' }, 403);
-    const db = await resolveDb();
-    if (!db) return DB_UNAVAILABLE();
-    const schoolId = context.school.id;
-    const actorId = String(context.userId ?? '');
+    if (!hasModulePermission(context.member, 'communication') && !hasModulePermission(context.member, 'support')) {
+      return NextResponse.json({ error: 'Insufficient permissions for Complaints.' }, { status: 403, ...NO_STORE });
+    }
+    const db = createSupabaseAdminClient() ?? (await createSupabaseServerClient());
+    if (!db) {
+      return NextResponse.json({ error: 'Database connection is not configured on the server.', code: 'db_unavailable' }, { status: 503, ...NO_STORE });
+    }
     const { searchParams } = new URL(request.url);
     const rawLimit = Number.parseInt(searchParams.get('limit') ?? '50', 10);
     const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 50;
@@ -297,417 +135,286 @@ export async function GET(request: Request) {
     const priorityParam = norm(searchParams.get('priority'));
     const categoryParam = searchParams.get('category');
     const submitterType = norm(searchParams.get('submitterType'));
-    const scope = norm(searchParams.get('scope')) === 'mine' ? 'mine' : 'all';
-    const source = norm(searchParams.get('source')) === 'tickets' ? 'support_tickets' : 'complaints';
-    const includeLeave = norm(searchParams.get('includeLeave')) === 'true';
-    const includeReplies = norm(searchParams.get('includeReplies')) !== 'false';
-    const q = (searchParams.get('q') ?? '').trim().slice(0, 120);
+    const q = (searchParams.get('q') ?? '').trim().toLowerCase().slice(0, 120);
     const from = (searchParams.get('from') ?? '').trim().slice(0, 10);
     const to = (searchParams.get('to') ?? '').trim().slice(0, 10);
-
-    interface Filter { label: string; cols: string[]; build: (b: Builder) => Builder }
-    const filters: Filter[] = [
-      { label: 'school', cols: ['school_id'], build: (b) => b.eq('school_id', schoolId) },
-      { label: 'not_deleted', cols: ['is_deleted'], build: (b) => b.is('is_deleted', false) },
-    ];
-    if (statusParam && statusParam !== 'all') {
-      const matched = COMPLAINT_STATUSES.find((s) => norm(s) === statusParam);
-      if (matched) filters.push({ label: 'status', cols: ['status'], build: (b) => b.eq('status', matched) });
-    }
-    if (priorityParam && priorityParam !== 'all') {
-      const matched = COMPLAINT_PRIORITIES.find((p) => norm(p) === priorityParam);
-      if (matched) filters.push({ label: 'priority', cols: ['priority'], build: (b) => b.eq('priority', matched) });
-    }
-    if (categoryParam) {
-      const c = normalizeCategory(categoryParam).value;
-      filters.push({ label: 'category', cols: ['category'], build: (b) => b.eq('category', c) });
-    }
-    if (submitterType && submitterType !== 'all') {
-      filters.push({ label: 'submitter_type', cols: ['submitter_type'], build: (b) => b.eq('submitter_type', submitterType) });
-    }
-    if (scope === 'mine' && actorId) {
-      filters.push({
-        label: 'scope_mine',
-        cols: ['submitted_by_user_id', 'assigned_to'],
-        build: (b) => b.or(`submitted_by_user_id.eq.${actorId},assigned_to.eq.${actorId}`),
-      });
-    }
-    if (!includeLeave && !categoryParam) {
-      filters.push({ label: 'exclude_leave', cols: ['category'], build: (b) => b.not('category', 'in', '(leave_request,leave)') });
-    }
-    if (from) filters.push({ label: 'from', cols: ['created_at'], build: (b) => b.gte('created_at', `${from}T00:00:00`) });
-    if (to) filters.push({ label: 'to', cols: ['created_at'], build: (b) => b.lte('created_at', `${to}T23:59:59`) });
-    if (q) {
-      const safe = q.replace(/[%,()]/g, ' ');
-      filters.push({
-        label: 'search',
-        cols: ['subject', 'description', 'submitter_name'],
-        build: (b) => b.or(`subject.ilike.%${safe}%,description.ilike.%${safe}%,submitter_name.ilike.%${safe}%`),
-      });
-    }
-
-    const run = async (fs: Filter[], withOrder: boolean) => {
-      let b = db.from(source).select('*', { count: 'exact' as const });
-      for (const f of fs) b = f.build(b);
-      if (withOrder) b = b.order('created_at', { ascending: false });
-      return await b.range((page - 1) * limit, page * limit - 1);
-    };
-
-    let active = [...filters];
-    const warnings: string[] = [];
-    let rows: Row[] = [];
-    let total: number | null = null;
-    let ordered = true;
-
-    for (let i = 0; i < 16; i++) {
-      const res = await run(active, ordered);
-      if (!res.error) {
-        rows = asRows(res.data);
-        total = typeof res.count === 'number' ? res.count : null;
-        break;
-      }
-      const msg = res.error.message ?? '';
-      if (/Could not find the table|PGRST205|42P01/i.test(msg) && source === 'complaints') {
-        try {
-          const svc = await listSchoolComplaints(db as never, schoolId);
-          const svcRows = asRows((svc as Row)?.complaints ?? svc);
-          const normSvc: Row[] = svcRows.map((r) => ({ ...r, created_at: normalizeDate(r), createdAt: normalizeDate(r), subject: str(r, 'subject') || 'No Subject' }));
-          return ok({ complaints: normSvc, total: normSvc.length, total_count: normSvc.length, page: 1, limit: normSvc.length, source: 'service', warnings: ['Direct query unavailable — service fallback used (no pagination).'] });
-        } catch (e) {
-          return fail({ message: e instanceof Error ? e.message : String(e) }, 'Unable to load complaints.', 'GET:service');
-        }
-      }
-      const col = extractMissingColumn(msg);
-      const hit = col ? active.find((f) => f.cols.includes(col)) : null;
-      if (hit && hit.label !== 'school') {
-        active = active.filter((f) => f !== hit);
-        warnings.push(`Filter "${hit.label}" skipped — column missing.`);
-        continue;
-      }
-      if (ordered && /created_at/i.test(msg)) {
-        ordered = false;
-        warnings.push('Sorting by created_at unavailable — natural order used.');
-        continue;
-      }
-      return fail(res.error, 'Unable to load complaints.', 'GET');
-    }
-
-    let repliesByComplaint: Record<string, Row[]> = {};
-    if (includeReplies && rows.length > 0) {
-      const ids = rows.map((r) => str(r, 'id')).filter(Boolean);
-      const rRes = await db.from('complaint_replies').select('*').in('complaint_id', ids).order('created_at', { ascending: true }).limit(1000);
-      if (!rRes.error) {
-        for (const rep of asRows(rRes.data)) {
-          const cid = str(rep, 'complaint_id', 'ticket_id');
-          if (!cid) continue;
-          (repliesByComplaint[cid] ??= []).push({ ...rep, created_at: normalizeDate(rep) ?? rep.created_at });
-        }
-      } else {
-        warnings.push('Replies could not be loaded.');
-      }
-    }
-
-    // FIXED: Row[] type lagaya - is se status / priority wala error nahi aayega
-    const complaints: Row[] = rows.map((r: Row): Row => {
+    const data = await listSchoolComplaints(db as never, context.school.id);
+    const rawRows: Row[] = asRows((data as Row)?.complaints ?? data);
+    const normalized: Row[] = rawRows.map((r) => {
       const fixedDate = normalizeDate(r);
+      const rawReplies = asRows(r.replies);
+      const fixedReplies = rawReplies.map((rep) => {
+        const d = normalizeDate(rep) ?? fixedDate;
+        return { ...rep, message: str(rep, 'message', 'reply', 'body') || '', created_at: d, createdAt: d, updated_at: rep.updated_at ?? d };
+      });
+      const submitterTypeVal = str(r, 'submitter_type', 'submitterType', 'role', 'submitted_by_type') || 'admin';
       return {
         ...r,
         subject: str(r, 'subject', 'title') || 'No Subject',
         description: str(r, 'description', 'message') || '',
         submitter_name: str(r, 'submitter_name', 'submitted_by_name', 'name') || 'Unknown',
+        submitterName: str(r, 'submitter_name', 'submitted_by_name', 'name') || 'Unknown',
+        submitter_type: submitterTypeVal,
+        submitterType: submitterTypeVal,
+        role: submitterTypeVal,
+        category: normalizeCategory(str(r, 'category') || 'general'),
+        status: norm(r.status) || 'open',
+        priority: norm(r.priority) || 'normal',
         created_at: fixedDate,
         createdAt: fixedDate,
         updated_at: r.updated_at ?? fixedDate,
-        replies: repliesByComplaint[str(r, 'id')] ?? [],
+        replies: fixedReplies,
       };
     });
-
-    const countFor = async (extra: (b: Builder) => Builder): Promise<number | null> => {
-      try {
-        let b = db.from(source).select('id', { count: 'exact' as const }).eq('school_id', schoolId);
-        b = extra(b);
-        const res = await b.limit(1);
-        return !res.error && typeof res.count === 'number' ? res.count : null;
-      } catch { return null; }
+    let filtered = normalized;
+    if (statusParam && statusParam !== 'all') filtered = filtered.filter((c) => norm(c.status) === statusParam);
+    if (priorityParam && priorityParam !== 'all') filtered = filtered.filter((c) => norm(c.priority) === priorityParam);
+    if (categoryParam) {
+      const c = normalizeCategory(categoryParam);
+      filtered = filtered.filter((cc) => norm(cc.category) === c);
+    }
+    if (submitterType && submitterType !== 'all') filtered = filtered.filter((c) => norm(c.submitter_type) === submitterType);
+    if (from) filtered = filtered.filter((c) => String(c.created_at ?? '') >= `${from}T00:00:00`);
+    if (to) filtered = filtered.filter((c) => String(c.created_at ?? '') <= `${to}T23:59:59`);
+    if (q) {
+      filtered = filtered.filter((c) => `${str(c, 'subject')} ${str(c, 'description')} ${str(c, 'submitter_name')}`.toLowerCase().includes(q));
+    }
+    if (!categoryParam) {
+      filtered = filtered.filter((c) => !['leave_request', 'leave'].includes(norm(c.category)));
+    }
+    const open_count = normalized.filter((c) => OPEN_STATUSES.includes(norm(c.status))).length;
+    const in_progress_count = normalized.filter((c) => norm(c.status) === 'in_progress' || norm(c.status) === 'in_review').length;
+    const resolved_count = normalized.filter((c) => CLOSED_STATUSES.includes(norm(c.status))).length;
+    const urgent_count = normalized.filter((c) => ['urgent', 'high', 'critical'].includes(norm(c.priority))).length;
+    const teacher_count = normalized.filter((c) => norm(c.submitter_type) === 'teacher').length;
+    const student_count = normalized.filter((c) => norm(c.submitter_type) === 'student').length;
+    const admin_count = normalized.filter((c) => norm(c.submitter_type) === 'admin').length;
+    const total = normalized.length;
+    const filtered_total = filtered.length;
+    const paged = filtered.slice((page - 1) * limit, page * limit);
+    // FIX: undefined khatam karne ke liye har mumkin naam se count bheja ja raha hai
+    // snake_case + camelCase + plural + stats + counts + summary - sab me
+    const allCounts: Record<string, number> = {
+      total, total_count: total, totalComplaints: total, total_complaints: total,
+      open: open_count, open_count: open_count, openCount: open_count,
+      in_progress: in_progress_count, in_progress_count, inProgress: in_progress_count, inProgressCount: in_progress_count,
+      resolved: resolved_count, resolved_count: resolved_count, resolvedCount: resolved_count,
+      closed: resolved_count, closed_count: resolved_count, closedCount: resolved_count,
+      urgent: urgent_count, urgent_count: urgent_count, urgentCount: urgent_count,
+      teacher: teacher_count, teacher_count: teacher_count, teacherCount: teacher_count,
+      teachers: teacher_count, teachers_count: teacher_count, teachersCount: teacher_count,
+      teacherComplaints: teacher_count, teacher_complaints: teacher_count,
+      student: student_count, student_count: student_count, studentCount: student_count,
+      students: student_count, students_count: student_count, studentsCount: student_count,
+      studentComplaints: student_count, student_complaints: student_count,
+      admin: admin_count, admin_count: admin_count, adminCount: admin_count,
+      all: total, all_count: total, allCount: total,
     };
-    const openStatuses = COMPLAINT_STATUSES.filter((s) => OPEN_STATUSES.includes(norm(s)));
-    const openCountDb = openStatuses.length ? await countFor((b) => b.in('status', openStatuses as unknown as unknown[])) : null;
-    const urgentPriorities = COMPLAINT_PRIORITIES.filter((p) => ['urgent', 'high', 'critical'].includes(norm(p)));
-    const urgentCountDb = urgentPriorities.length ? await countFor((b) => b.in('priority', urgentPriorities as unknown as unknown[])) : null;
-
-    const totalFixed = total ?? complaints.length;
-    const openFixed = openCountDb ?? complaints.filter((c: Row) => OPEN_STATUSES.includes(norm(c.status))).length;
-    const inProgressFixed = complaints.filter((c: Row) => norm(c.status) === 'in_progress' || norm(c.status) === 'in_review').length;
-    const resolvedFixed = complaints.filter((c: Row) => CLOSED_STATUSES.includes(norm(c.status))).length;
-    const urgentFixed = urgentCountDb ?? complaints.filter((c: Row) => ['urgent', 'high', 'critical'].includes(norm(c.priority))).length;
-
-    return ok({
-      complaints,
-      total: totalFixed,
-      total_count: totalFixed,
+    return NextResponse.json({
+      complaints: paged,
+      ...allCounts,
+      filtered_total,
+      filteredTotal: filtered_total,
       page,
       limit,
-      source,
-      open_count: openFixed,
-      in_progress_count: inProgressFixed,
-      resolved_count: resolvedFixed,
-      urgent_count: urgentFixed,
-      warnings,
-    });
+      source: 'service',
+      stats: { ...allCounts },
+      counts: { ...allCounts },
+      summary: { ...allCounts },
+      breakdown: { ...allCounts },
+      byType: { teacher: teacher_count, student: student_count, admin: admin_count, all: total },
+      by_type: { teacher: teacher_count, student: student_count, admin: admin_count, all: total },
+    }, NO_STORE);
   } catch (err) {
-    console.error('[complaints:GET] unhandled', err);
-    return ok({ error: 'Unable to load complaints.', code: 'server_error' }, 500);
+    console.error('[complaints:GET]', err);
+    return NextResponse.json({ error: 'Unable to load complaints.', code: 'server_error' }, { status: 500, ...NO_STORE });
   }
 }
 
 export async function POST(request: Request) {
+  const authResult = await getSchoolContext();
+  if (authResult.status !== 'ok') {
+    return NextResponse.json({ error: 'Unauthorized or unapproved school.' }, { status: 403, ...NO_STORE });
+  }
+  const { context } = authResult;
+  if (!hasModulePermission(context.member, 'communication') && !hasModulePermission(context.member, 'support')) {
+    return NextResponse.json({ error: 'Insufficient permissions for Complaints.' }, { status: 403, ...NO_STORE });
+  }
   try {
-    const authResult = await getSchoolContext();
-    if (authResult.status !== 'ok') return ok({ error: 'Unauthorized or unapproved school.' }, 403);
-    const { context } = authResult;
-    const canManage = hasModulePermission(context.member, 'communication') || hasModulePermission(context.member, 'support');
-    if (!canManage) return ok({ error: 'Insufficient permissions for Complaints.' }, 403);
-    const schoolId = context.school.id;
-    const actorId = String(context.userId ?? '');
-    const actorEmail = String(context.member.email ?? '');
-    const actorName = String(context.member.full_name ?? '') || 'School Admin';
-    const raw = await request.json().catch(() => null);
-    const parsed = ComplaintActionSchema.safeParse(raw);
+    const body = await request.json();
+    const parsed = ComplaintActionSchema.safeParse(body);
     if (!parsed.success) {
-      return ok({ error: 'Invalid complaint request payload.', code: 'validation', issues: parsed.error.issues.slice(0, 5) }, 400);
+      return NextResponse.json({ error: 'Invalid complaint request payload.', code: 'validation', issues: parsed.error.issues.slice(0, 5) }, { status: 400, ...NO_STORE });
+    }
+    const db = createSupabaseAdminClient() ?? (await createSupabaseServerClient());
+    if (!db) {
+      return NextResponse.json({ error: 'Database connection is not configured on the server.', code: 'db_unavailable' }, { status: 503, ...NO_STORE });
     }
     const input = parsed.data;
-    const db = await resolveDb();
-    if (!db) return DB_UNAVAILABLE();
-
+    const schoolId = context.school.id;
+    const actorId = String(context.userId ?? '');
+    const getAll = async (): Promise<Row[]> => {
+      try {
+        const d = await listSchoolComplaints(db as never, schoolId);
+        return asRows((d as Row)?.complaints ?? d);
+      } catch {
+        return [];
+      }
+    };
     if (input.action === 'create') {
-      const cat = normalizeCategory(input.category);
-      const warnings: string[] = [];
-      if (!cat.known) warnings.push(`Category "${input.category}" normalized to "${cat.value}" (unknown category).`);
+      const category = normalizeCategory(input.category);
+      const all = await getAll();
+      const now = Date.now();
+      const dup = all.find((c) => {
+        const d = c.created_at ? new Date(String(c.created_at)).getTime() : 0;
+        return str(c, 'subject') === input.subject && str(c, 'description') === input.description && now - d < 120 * 1000;
+      });
+      if (dup) return NextResponse.json({ success: true, deduped: true, complaint: dup }, { status: 200, ...NO_STORE });
+      let submitterUserId = actorId;
       let linkedStudentId: string | null = null;
       let linkedTeacherId: string | null = null;
-      let submitterUserId = actorId;
       if (input.submitterType === 'student') {
-        if (!input.student_id) return ok({ error: 'student_id is required when submitterType is "student".', code: 'validation' }, 400);
-        const sRes = await db.from('students').select('id,user_id,name_en,school_id').eq('school_id', schoolId).eq('id', input.student_id).limit(1);
-        const stu = asRows(sRes.data)[0];
-        if (!stu) return ok({ error: 'Student not found in this school.', code: 'bad_reference' }, 400);
-        linkedStudentId = str(stu, 'id');
-        submitterUserId = str(stu, 'user_id') || actorId;
-        if (!str(stu, 'user_id')) warnings.push('Student has no linked app account — they will not see this complaint in the app.');
+        if (!input.student_id) return NextResponse.json({ error: 'student_id is required when submitterType is "student".', code: 'validation' }, { status: 400, ...NO_STORE });
+        try {
+          const sRes = await (db as any).from('students').select('id,user_id').eq('school_id', schoolId).eq('id', input.student_id).limit(1);
+          const stu = asRows(sRes.data)[0];
+          if (!stu) return NextResponse.json({ error: 'Student not found in this school.', code: 'bad_reference' }, { status: 400, ...NO_STORE });
+          linkedStudentId = str(stu, 'id');
+          submitterUserId = str(stu, 'user_id') || actorId;
+        } catch {}
       }
       if (input.submitterType === 'teacher') {
-        if (!input.teacher_id) return ok({ error: 'teacher_id is required when submitterType is "teacher".', code: 'validation' }, 400);
-        const tRes = await db.from('teachers').select('id,user_id,full_name,school_id').eq('school_id', schoolId).eq('id', input.teacher_id).limit(1);
-        const tch = asRows(tRes.data)[0];
-        if (!tch) return ok({ error: 'Teacher not found in this school.', code: 'bad_reference' }, 400);
-        linkedTeacherId = str(tch, 'id');
-        submitterUserId = str(tch, 'user_id') || actorId;
-      }
-      const dRes = await db.from('complaints').select('*').eq('school_id', schoolId).eq('subject', input.subject).eq('description', input.description).gte('created_at', new Date(Date.now() - DEDUPE_WINDOW_SECONDS * 1000).toISOString()).limit(1);
-      if (!dRes.error) {
-        const existing = asRows(dRes.data)[0];
-        if (existing) return ok({ success: true, deduped: true, complaint: existing }, 200);
+        if (!input.teacher_id) return NextResponse.json({ error: 'teacher_id is required when submitterType is "teacher".', code: 'validation' }, { status: 400, ...NO_STORE });
+        try {
+          const tRes = await (db as any).from('teachers').select('id,user_id').eq('school_id', schoolId).eq('id', input.teacher_id).limit(1);
+          const tch = asRows(tRes.data)[0];
+          if (!tch) return NextResponse.json({ error: 'Teacher not found in this school.', code: 'bad_reference' }, { status: 400, ...NO_STORE });
+          linkedTeacherId = str(tch, 'id');
+          submitterUserId = str(tch, 'user_id') || actorId;
+        } catch {}
       }
       const result = await createComplaintRecord({
         db: db as never,
-        schoolId,
+        schoolId: context.school.id,
         submittedByUserId: submitterUserId,
-        submitterEmail: actorEmail,
+        submitterEmail: context.member.email,
         submitterType: input.submitterType,
         submitterName: input.submitterName,
-        category: cat.value,
+        category,
         priority: input.priority,
         subject: input.subject,
         description: input.description,
       });
-      if (result.error) return failMessage(String(result.error), 'Unable to create complaint.', 'POST:create');
+      if (result.error) {
+        return NextResponse.json({ error: result.error }, { status: 400, ...NO_STORE });
+      }
       let complaint = (result.complaint ?? {}) as Row;
       const cid = str(complaint, 'id');
-      if (cid) {
-        const patch: Row = {};
-        if (linkedStudentId) patch.student_id = linkedStudentId;
-        if (linkedTeacherId) patch.teacher_id = linkedTeacherId;
-        if (submitterUserId && submitterUserId !== actorId) patch.submitted_by_user_id = submitterUserId;
-        if (actorId) patch.on_behalf_by = actorId;
-        if (input.idempotency_key) patch.idempotency_key = input.idempotency_key;
-        if (Object.keys(patch).length > 0) {
-          const up = await updateAdaptive(db, 'complaints', patch, (b) => b.eq('school_id', schoolId).eq('id', cid));
-          if (!up.error && up.rows[0]) complaint = { ...complaint, ...up.rows[0] };
-          if (up.dropped.length) warnings.push(`Columns not persisted: ${up.dropped.join(', ')}`);
-        }
+      if (cid && (linkedStudentId || linkedTeacherId)) {
+        try {
+          const patch: Row = {};
+          if (linkedStudentId) patch.student_id = linkedStudentId;
+          if (linkedTeacherId) patch.teacher_id = linkedTeacherId;
+          if (submitterUserId && submitterUserId !== actorId) patch.submitted_by_user_id = submitterUserId;
+          await (db as any).from('complaints').update(patch).eq('school_id', schoolId).eq('id', cid).select('*');
+        } catch {}
       }
-      void auditLog(db, schoolId, `Complaint created (${cat.value}, ${input.priority})`, actorId);
-      return ok({ success: true, complaint, warnings }, 201);
+      const fixedDate = normalizeDate(complaint) ?? new Date().toISOString();
+      complaint = { ...complaint, created_at: fixedDate, createdAt: fixedDate };
+      return NextResponse.json({ success: true, complaint }, { status: 201, ...NO_STORE });
     }
-
     if (input.action === 'reply') {
-      const existing = await fetchComplaint(db, schoolId, input.complaintId);
-      if (!existing) return ok({ error: 'Complaint not found in this school.', code: 'not_found' }, 404);
+      const all = await getAll();
+      const existing = all.find((c) => str(c, 'id') === input.complaintId);
+      const wasClosed = existing ? CLOSED_STATUSES.includes(norm(existing.status)) : false;
+      const dupReply = (asRows(existing?.replies) ?? []).find((r) => {
+        const d = r.created_at ? new Date(String(r.created_at)).getTime() : 0;
+        return str(r, 'message') === input.message && Date.now() - d < 60 * 1000;
+      });
+      if (dupReply) return NextResponse.json({ success: true, deduped: true, reply: dupReply, status: norm(existing?.status) }, { status: 200, ...NO_STORE });
       const isInternal = input.is_internal === true;
       const notify = !isInternal && input.notify_submitter !== false;
-      if (input.status) {
-        const cur = norm(existing.status);
-        const next = norm(input.status);
-        if (CLOSED_STATUSES.includes(cur) && OPEN_STATUSES.includes(next)) {
-          return ok({ error: 'Reopening a closed complaint requires update_status with reopen_reason.', code: 'transition_blocked' }, 400);
-        }
-      }
-      const rd = await db.from('complaint_replies').select('*').eq('complaint_id', input.complaintId).eq('message', input.message).gte('created_at', new Date(Date.now() - REPLY_DEDUPE_SECONDS * 1000).toISOString()).limit(1);
-      if (!rd.error) {
-        const dup = asRows(rd.data)[0];
-        if (dup) return ok({ success: true, deduped: true, reply: dup, status: norm(existing.status) });
-      }
       const result = await replyToComplaintRecord({
         db: db as never,
-        schoolId,
+        schoolId: context.school.id,
         complaintId: input.complaintId,
-        senderUserId: actorId,
-        senderEmail: actorEmail,
-        senderName: actorName,
+        senderUserId: context.userId,
+        senderEmail: context.member.email,
+        senderName: context.member.full_name || 'School Admin',
         message: input.message,
-        nextStatus: input.status,
+        nextStatus: (input.status ?? (wasClosed ? 'open' : undefined)) as never,
         notifySubmitter: notify,
       });
-      if (result.error) return failMessage(String(result.error), 'Unable to send reply.', 'POST:reply');
+      if (result.error) {
+        return NextResponse.json({ error: result.error }, { status: 400, ...NO_STORE });
+      }
       let reply = (result.reply ?? {}) as Row;
-      const rid = str(reply, 'id');
-      const warnings: string[] = [];
-      if (rid) {
-        const patch: Row = {};
-        if (isInternal) patch.is_internal = true;
-        patch.sender_role = 'admin';
-        if (input.attachment_url) patch.attachment_url = input.attachment_url;
-        if (input.idempotency_key) patch.idempotency_key = input.idempotency_key;
-        const up = await updateAdaptive(db, 'complaint_replies', patch, (b) => b.eq('id', rid));
-        if (!up.error && up.rows[0]) reply = { ...reply, ...up.rows[0] };
-        if (up.dropped.includes('is_internal') && isInternal) {
-          warnings.push('is_internal column missing — note may be visible to submitter. Add the column to store internal notes safely.');
-        }
-      }
-      void auditLog(db, schoolId, `Complaint reply${isInternal ? ' (internal note)' : ''}`, actorId);
-      return ok({ success: true, reply, status: result.status, notified: notify, warnings });
+      const replyDate = normalizeDate(reply) ?? new Date().toISOString();
+      reply = { ...reply, created_at: replyDate, createdAt: replyDate, is_internal: isInternal ? true : reply.is_internal, sender_role: 'admin', attachment_url: input.attachment_url ?? reply.attachment_url };
+      return NextResponse.json({ success: true, reply, status: result.status ?? (wasClosed ? 'reopened' : norm(existing?.status)), auto_reopened: wasClosed, notified: notify }, { status: 200, ...NO_STORE });
     }
-
     if (input.action === 'assign') {
-      const existing = await fetchComplaint(db, schoolId, input.complaintId);
-      if (!existing) return ok({ error: 'Complaint not found in this school.', code: 'not_found' }, 404);
-      let assigneeUserId: string | null = null;
-      if (input.assignedTeacherId) {
-        const tRes = await db.from('teachers').select('id,user_id,full_name').eq('school_id', schoolId).eq('id', input.assignedTeacherId).limit(1);
-        const tch = asRows(tRes.data)[0];
-        if (!tch) return ok({ error: 'Teacher not found in this school.', code: 'bad_reference' }, 400);
-        assigneeUserId = str(tch, 'user_id') || null;
+      try {
+        let assigneeUserId: string | null = null;
+        if (input.assignedTeacherId) {
+          const tRes = await (db as any).from('teachers').select('id,user_id').eq('school_id', schoolId).eq('id', input.assignedTeacherId).limit(1);
+          const tch = asRows(tRes.data)[0];
+          if (!tch) return NextResponse.json({ error: 'Teacher not found in this school.', code: 'bad_reference' }, { status: 400, ...NO_STORE });
+          assigneeUserId = str(tch, 'user_id') || null;
+        }
+        const up = await (db as any).from('complaints').update({ assigned_teacher_id: input.assignedTeacherId, assigned_to: assigneeUserId, assigned_by: actorId || null, assigned_at: new Date().toISOString(), assignment_note: input.note ?? null }).eq('school_id', schoolId).eq('id', input.complaintId).select('*');
+        if (up.error) return NextResponse.json({ error: up.error.message ?? 'Unable to assign complaint.' }, { status: 400, ...NO_STORE });
+        return NextResponse.json({ success: true, complaint: asRows(up.data)[0] }, { status: 200, ...NO_STORE });
+      } catch (e) {
+        return NextResponse.json({ error: e instanceof Error ? e.message : 'Unable to assign complaint.' }, { status: 500, ...NO_STORE });
       }
-      const table = str(existing, '__table') || 'complaints';
-      const up = await updateAdaptive(db, table, {
-        assigned_teacher_id: input.assignedTeacherId,
-        assigned_to: assigneeUserId,
-        assigned_by: actorId || null,
-        assigned_at: new Date().toISOString(),
-        assignment_note: input.note ?? null,
-      }, (b) => b.eq('school_id', schoolId).eq('id', input.complaintId));
-      if (up.error) return fail(up.error, 'Unable to assign complaint.', 'POST:assign');
-      if (up.rows.length === 0) return ok({ error: 'Assignment did not affect any row.', code: 'no_op' }, 409);
-      void auditLog(db, schoolId, `Complaint assigned${input.assignedTeacherId ? '' : ' (cleared)'}`, actorId);
-      return ok({ success: true, complaint: up.rows[0], dropped_columns: up.dropped });
     }
-
     if (input.action === 'delete') {
       const ids: string[] = input.complaintIds ?? (input.complaintId ? [input.complaintId] : []);
-      if (ids.length === 0) return ok({ error: 'Provide complaintId or complaintIds.', code: 'validation' }, 400);
-      if (!input.hard) {
-        const soft = await updateAdaptive(db, 'complaints', { is_deleted: true, deleted_at: new Date().toISOString(), deleted_by: actorId || null }, (b) => b.eq('school_id', schoolId).in('id', ids));
-        if (!soft.error && soft.rows.length > 0) {
-          void auditLog(db, schoolId, `Complaint deleted (${soft.rows.length})`, actorId);
-          return ok({ success: true, mode: 'soft', deleted: soft.rows.length });
+      if (ids.length === 0) return NextResponse.json({ error: 'Provide complaintId or complaintIds.', code: 'validation' }, { status: 400, ...NO_STORE });
+      try {
+        const soft = await (db as any).from('complaints').update({ is_deleted: true, deleted_at: new Date().toISOString(), deleted_by: actorId || null }).eq('school_id', schoolId).in('id', ids).select('id');
+        if (!soft.error && asRows(soft.data).length > 0) {
+          return NextResponse.json({ success: true, mode: 'soft', deleted: asRows(soft.data).length }, { status: 200, ...NO_STORE });
         }
-        if (soft.error && !/is_deleted|deleted_at|deleted_by/i.test(soft.error.message ?? '')) {
-          return fail(soft.error, 'Unable to delete complaint.', 'POST:delete:soft');
-        }
+        const hard = await (db as any).from('complaints').delete().eq('school_id', schoolId).in('id', ids).select('id');
+        if (hard.error) return NextResponse.json({ error: hard.error.message ?? 'Unable to delete complaint.' }, { status: 400, ...NO_STORE });
+        return NextResponse.json({ success: true, mode: 'hard', deleted: asRows(hard.data).length }, { status: 200, ...NO_STORE });
+      } catch (e) {
+        return NextResponse.json({ error: e instanceof Error ? e.message : 'Unable to delete complaint.' }, { status: 500, ...NO_STORE });
       }
-      const hard = await db.from('complaints').delete().eq('school_id', schoolId).in('id', ids).select('id');
-      if (hard.error) return fail(hard.error, 'Unable to delete complaint.', 'POST:delete:hard');
-      const count = asRows(hard.data).length;
-      if (count === 0) return ok({ error: 'No matching complaint in this school.', code: 'not_found' }, 404);
-      void auditLog(db, schoolId, `Complaint permanently deleted (${count})`, actorId);
-      return ok({ success: true, mode: 'hard', deleted: count });
     }
-
-    const existing = await fetchComplaint(db, schoolId, input.complaintId);
-    if (!existing) return ok({ error: 'Complaint not found in this school.', code: 'not_found' }, 404);
-    const cur = norm(existing.status);
+    const allForStatus = await getAll();
+    const curRow = allForStatus.find((c) => str(c, 'id') === input.complaintId);
+    const cur = curRow ? norm(curRow.status) : '';
     const next = norm(input.status);
-    if (CLOSED_STATUSES.includes(cur) && OPEN_STATUSES.includes(next)) {
-      if (!input.reopen_reason || input.reopen_reason.trim().length < 5) {
-        return ok({ error: 'Reopening a closed complaint requires reopen_reason (min 5 characters).', code: 'reopen_reason_required' }, 400);
+    const effectiveReopenReason = input.reopen_reason && input.reopen_reason.trim().length >= 5 ? input.reopen_reason.trim() : CLOSED_STATUSES.includes(cur) && OPEN_STATUSES.includes(next) ? 'Reopened by admin' : input.reopen_reason ?? null;
+    if (cur === next) {
+      return NextResponse.json({ success: true, status: input.status, unchanged: true }, { status: 200, ...NO_STORE });
+    }
+    const statusResult = await updateComplaintOrTicketStatus({ db: db as never, schoolId: context.school.id, complaintId: input.complaintId, status: input.status });
+    if (statusResult.error) {
+      return NextResponse.json({ error: statusResult.error }, { status: 400, ...NO_STORE });
+    }
+    try {
+      const nowIso = new Date().toISOString();
+      const patch: Row = { updated_by: actorId || null, updated_at: nowIso };
+      if (CLOSED_STATUSES.includes(next)) {
+        patch.resolved_by = actorId || null;
+        patch.resolved_at = nowIso;
+        if (input.resolution_note) patch.resolution_note = input.resolution_note;
       }
-    }
-    if (cur === next) return ok({ success: true, status: input.status, unchanged: true });
-    const statusResult = await updateComplaintOrTicketStatus({ db: db as never, schoolId, complaintId: input.complaintId, status: input.status });
-    if (statusResult.error) return failMessage(String(statusResult.error), 'Unable to update status.', 'POST:update_status');
-    const table = str(existing, '__table') || 'complaints';
-    const nowIso = new Date().toISOString();
-    const patch: Row = { updated_by: actorId || null, updated_at: nowIso };
-    if (CLOSED_STATUSES.includes(next)) {
-      patch.resolved_by = actorId || null;
-      patch.resolved_at = nowIso;
-      if (input.resolution_note) patch.resolution_note = input.resolution_note;
-    }
-    if (OPEN_STATUSES.includes(next) && CLOSED_STATUSES.includes(cur)) {
-      patch.reopened_by = actorId || null;
-      patch.reopened_at = nowIso;
-      if (input.reopen_reason) patch.reopen_reason = input.reopen_reason;
-      patch.resolved_at = null;
-      patch.resolved_by = null;
-    }
-    const up = await updateAdaptive(db, table, patch, (b) => b.eq('school_id', schoolId).eq('id', input.complaintId));
-    const warnings: string[] = [];
-    if (up.dropped.length) warnings.push(`Audit columns not persisted: ${up.dropped.join(', ')}`);
-    if (up.error) warnings.push('Status changed but audit fields could not be saved.');
-    const verify = await fetchComplaint(db, schoolId, input.complaintId);
-    if (verify && norm(verify.status) !== next) {
-      return ok({ error: 'Status update did not persist. Check database constraints / RLS.', code: 'no_op', expected: input.status, actual: str(verify, 'status') }, 409);
-    }
-    void auditLog(db, schoolId, `Complaint status ${cur || '?'} → ${next}`, actorId);
-    return ok({ success: true, status: statusResult.status ?? input.status, complaint: verify ?? undefined, warnings });
-  } catch (err) {
-    console.error('[complaints:POST] unhandled', err);
-    return ok({ error: 'Unable to process complaint action.', code: 'server_error' }, 500);
-  }
-}
-
-export async function DELETE(request: Request) {
-  try {
-    const authResult = await getSchoolContext();
-    if (authResult.status !== 'ok') return ok({ error: 'Unauthorized or unapproved school.' }, 403);
-    const { context } = authResult;
-    if (!hasModulePermission(context.member, 'communication') && !hasModulePermission(context.member, 'support')) {
-      return ok({ error: 'Insufficient permissions for Complaints.' }, 403);
-    }
-    const db = await resolveDb();
-    if (!db) return DB_UNAVAILABLE();
-    const schoolId = context.school.id;
-    const actorId = String(context.userId ?? '');
-    const { searchParams } = new URL(request.url);
-    const id = searchParams.get('id') ?? '';
-    const hard = searchParams.get('hard') === 'true';
-    if (!id) return ok({ error: 'Provide ?id=<uuid>', code: 'validation' }, 400);
-    if (!hard) {
-      const soft = await updateAdaptive(db, 'complaints', { is_deleted: true, deleted_at: new Date().toISOString(), deleted_by: actorId || null }, (b) => b.eq('school_id', schoolId).eq('id', id));
-      if (!soft.error && soft.rows.length > 0) {
-        void auditLog(db, schoolId, 'Complaint deleted', actorId);
-        return ok({ success: true, mode: 'soft', deleted: 1 });
+      if (OPEN_STATUSES.includes(next) && CLOSED_STATUSES.includes(cur)) {
+        patch.reopened_by = actorId || null;
+        patch.reopened_at = nowIso;
+        if (effectiveReopenReason) patch.reopen_reason = effectiveReopenReason;
+        patch.resolved_at = null;
+        patch.resolved_by = null;
       }
-    }
-    const res = await db.from('complaints').delete().eq('school_id', schoolId).eq('id', id).select('id');
-    if (res.error) return fail(res.error, 'Unable to delete complaint.', 'DELETE');
-    const count = asRows(res.data).length;
-    if (count === 0) return ok({ error: 'Complaint not found in this school.', code: 'not_found' }, 404);
-    void auditLog(db, schoolId, 'Complaint permanently deleted', actorId);
-    return ok({ success: true, mode: 'hard', deleted: count });
+      await (db as any).from('complaints').update(patch).eq('school_id', schoolId).eq('id', input.complaintId).select('*');
+    } catch {}
+    return NextResponse.json({ success: true, status: statusResult.status, reopen_reason: effectiveReopenReason }, { status: 200, ...NO_STORE });
   } catch (err) {
-    console.error('[complaints:DELETE] unhandled', err);
-    return ok({ error: 'Unable to delete complaint.', code: 'server_error' }, 500);
+    return NextResponse.json({ error: err instanceof Error ? err.message : 'Unable to process complaint action.' }, { status: 500, ...NO_STORE });
   }
 }

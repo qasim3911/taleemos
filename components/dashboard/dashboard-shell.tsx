@@ -38,18 +38,54 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
 
     let active = true;
 
+    // FIXED: Bell ab sirf MERA count ginega, poore school ka nahi
     const loadCounters = async () => {
-      const [{ count }, leavesRes, complaintsRes] = await Promise.all([
+      // 1. Apna user id lo
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      const myId = user?.id;
+
+      // 2. Apni personal unread + broadcast unread + meri read receipts lo
+      const [ownRes, broadcastRes, receiptsRes, leavesRes, complaintsRes] = await Promise.all([
+        myId
+          ? supabase
+              .from('notifications')
+              .select('id', { count: 'exact', head: true })
+              .eq('school_id', school.id)
+              .eq('recipient_user_id', myId)
+              .eq('is_read', false)
+          : Promise.resolve({ count: 0 as number | null }),
         supabase
           .from('notifications')
-          .select('id', { count: 'exact', head: true })
+          .select('id')
           .eq('school_id', school.id)
+          .is('recipient_user_id', null)
           .eq('is_read', false),
+        myId
+          ? supabase
+              .from('notification_reads')
+              .select('notification_id')
+              .eq('user_id', myId)
+              .eq('is_read', true)
+          : Promise.resolve({ data: [] as { notification_id: string }[] }),
         fetch('/api/leaves', { cache: 'no-store' }).catch(() => null),
         fetch('/api/complaints', { cache: 'no-store' }).catch(() => null),
       ]);
+
       if (!active) return;
-      setUnreadCount(count ?? 0);
+
+      // 3. Broadcast me se wo nikal do jo main pehle parh chuka hoon
+      const readIds = new Set(
+        ((receiptsRes as any)?.data ?? []).map((r: any) => r.notification_id)
+      );
+      const broadcastUnread = ((broadcastRes as any)?.data ?? []).filter(
+        (r: any) => !readIds.has(r.id)
+      ).length;
+
+      // 4. Bell pe sirf MERA count dikhao
+      setUnreadCount((ownRes?.count ?? 0) + broadcastUnread);
+
       if (leavesRes && leavesRes.ok) {
         const leaveData = await leavesRes.json().catch(() => null);
         if (active && leaveData?.summary && typeof leaveData.summary.pending === 'number') {
@@ -124,6 +160,19 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           event: '*',
           schema: 'public',
           table: 'support_tickets',
+          filter: `school_id=eq.${school.id}`,
+        },
+        () => {
+          void loadCounters();
+        }
+      )
+      // FIXED: notification_reads change ho to bhi bell refresh ho
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'notification_reads',
           filter: `school_id=eq.${school.id}`,
         },
         () => {
