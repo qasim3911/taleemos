@@ -6,7 +6,7 @@ import { exportRowsToExcel } from '@/lib/export/excel';
 
 export interface TableColumn<T> {
   key: string;
-  header: string;
+  header: string | React.ReactNode;
   align?: 'left' | 'right';
   render: (row: T) => React.ReactNode;
   exportValue?: (row: T) => string | number;
@@ -64,7 +64,7 @@ export function DataTable<T>({
       const obj: Record<string, unknown> = {};
       for (const col of columns) {
         if (col.exportValue) {
-          obj[col.header] = col.exportValue(row);
+          obj[typeof col.header === 'string' ? col.header : col.key] = col.exportValue(row);
         }
       }
       return obj;

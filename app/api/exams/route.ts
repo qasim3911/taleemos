@@ -6,6 +6,10 @@ import { ensurePublicUserProfile } from '@/lib/auth/ensure-user-profile';
 import { hasStudentsColumn } from '@/lib/students/identifiers';
 import { computeExamGrade } from '@/lib/exams/grading';
 
+/* ══════════════════════════════════════════════════════════════════
+   CONSTANTS & SCHEMAS
+   ══════════════════════════════════════════════════════════════════ */
+
 const VALID_EXAM_TYPES = ['Monthly', 'Midterm', 'Final', 'Test'] as const;
 
 const EXAM_TYPE_MAP: Record<string, (typeof VALID_EXAM_TYPES)[number]> = {
@@ -21,9 +25,12 @@ const EXAM_TYPE_MAP: Record<string, (typeof VALID_EXAM_TYPES)[number]> = {
   'pre-board': 'Test',
 };
 
+// FIX: Added grace_marks and re_evaluation support
 const BulkMarkRowSchema = z.object({
   student_id: z.string().uuid(),
   obtained_marks: z.number().min(0).max(10000),
+  grace_marks: z.number().min(0).max(100).optional().default(0),
+  re_evaluation: z.boolean().optional().default(false),
   attendance_status: z.enum(['present', 'absent']).default('present'),
   remarks: z.string().max(500).nullable().optional(),
 });
@@ -36,10 +43,20 @@ const ExamActionSchema = z.discriminatedUnion('action', [
     start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   }),
+  // NEW: Update Exam Action
+  z.object({
+    action: z.literal('update_exam'),
+    exam_id: z.string().uuid(),
+    title: z.string().trim().min(1).max(200),
+    exam_type: z.string().min(1),
+    start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  }),
   z.object({
     action: z.literal('delete_exam'),
     exam_id: z.string().uuid(),
   }),
+  // FIX: Added grace_marks and re_evaluation to save_marks
   z.object({
     action: z.literal('save_marks'),
     exam_id: z.string().uuid(),
@@ -48,9 +65,12 @@ const ExamActionSchema = z.discriminatedUnion('action', [
     total_marks: z.number().positive().max(10000),
     passing_marks: z.number().min(0).max(10000).optional(),
     obtained_marks: z.number().min(0).max(10000),
+    grace_marks: z.number().min(0).max(100).optional().default(0),
+    re_evaluation: z.boolean().optional().default(false),
     attendance_status: z.enum(['present', 'absent']).default('present'),
     remarks: z.string().max(500).nullable().optional(),
   }),
+  // FIX: Added grace_marks and re_evaluation to bulk_save_marks
   z.object({
     action: z.literal('bulk_save_marks'),
     exam_id: z.string().uuid(),
@@ -75,82 +95,81 @@ const ExamActionSchema = z.discriminatedUnion('action', [
   }),
 ]);
 
+type DbClient = NonNullable<ReturnType<typeof createSupabaseAdminClient>>;
+
+/* ══════════════════════════════════════════════════════════════════
+   GET HANDLER
+   ══════════════════════════════════════════════════════════════════ */
 export async function GET() {
-  const authResult = await getSchoolContext();
-  if (authResult.status !== 'ok') {
-    return NextResponse.json({ error: 'Unauthorized or unapproved school.' }, { status: 403 });
+  try {
+    const authResult = await getSchoolContext();
+    if (authResult.status !== 'ok') {
+      return NextResponse.json({ error: 'Unauthorized or unapproved school.' }, { status: 403 });
+    }
+
+    const { context } = authResult;
+    const db = createSupabaseAdminClient() ?? (await createSupabaseServerClient());
+    if (!db) {
+      return NextResponse.json({ error: 'Database connection unavailable.' }, { status: 503 });
+    }
+
+    const supportsStudentId = await hasStudentsColumn(db, 'student_id');
+    const studentSelect = supportsStudentId
+      ? 'id, admission_number, roll_number, student_id, name_en, class_id, section_id'
+      : 'id, admission_number, roll_number, name_en, class_id, section_id';
+
+    const [
+      { data: exams, error: eErr },
+      { data: students, error: sErr },
+      { data: subjects, error: subErr },
+      { data: classes, error: cErr },
+      { data: sections, error: secErr },
+      { data: marks, error: mErr },
+    ] = await Promise.all([
+      db.from('exams').select('*').eq('school_id', context.school.id).order('created_at', { ascending: false }),
+      db.from('students').select(studentSelect).eq('school_id', context.school.id).in('status', ['active', 'Active']).order('admission_number'),
+      db.from('subjects').select('id, name, code').eq('school_id', context.school.id).order('name'),
+      db.from('classes').select('id, name, level_order').eq('school_id', context.school.id).order('level_order'),
+      db.from('sections').select('id, name, class_id').eq('school_id', context.school.id).order('name'),
+      db.from('exam_marks').select('*').eq('school_id', context.school.id),
+    ]);
+
+    if (eErr || sErr || subErr || cErr || secErr || mErr) {
+      const err = eErr || sErr || subErr || cErr || secErr || mErr;
+      return NextResponse.json({ error: err?.message || 'Failed to fetch data.' }, { status: 400 });
+    }
+
+    return NextResponse.json({
+      exams: exams ?? [],
+      students: students ?? [],
+      subjects: subjects ?? [],
+      classes: classes ?? [],
+      sections: sections ?? [],
+      marks: marks ?? [],
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Internal server error.' },
+      { status: 500 }
+    );
   }
-
-  const { context } = authResult;
-  const db = createSupabaseAdminClient() ?? (await createSupabaseServerClient())!;
-  const supportsStudentId = await hasStudentsColumn(db, 'student_id');
-  const studentSelect = supportsStudentId
-    ? 'id, admission_number, roll_number, student_id, name_en, class_id, section_id'
-    : 'id, admission_number, roll_number, name_en, class_id, section_id';
-
-  const [
-    { data: exams, error: eErr },
-    { data: students },
-    { data: subjects },
-    { data: classes },
-    { data: sections },
-    { data: marks },
-  ] = await Promise.all([
-    db
-      .from('exams')
-      .select('*')
-      .eq('school_id', context.school.id)
-      .order('created_at', { ascending: false }),
-    db
-      .from('students')
-      .select(studentSelect)
-      .eq('school_id', context.school.id)
-      .in('status', ['active', 'Active'])
-      .order('admission_number'),
-    db
-      .from('subjects')
-      .select('id, name, code')
-      .eq('school_id', context.school.id)
-      .order('name'),
-    db
-      .from('classes')
-      .select('id, name, level_order')
-      .eq('school_id', context.school.id)
-      .order('level_order'),
-    db
-      .from('sections')
-      .select('id, name, class_id')
-      .eq('school_id', context.school.id)
-      .order('name'),
-    db.from('exam_marks').select('*').eq('school_id', context.school.id),
-  ]);
-
-  if (eErr) {
-    return NextResponse.json({ error: eErr.message }, { status: 400 });
-  }
-
-  return NextResponse.json({
-    exams: exams ?? [],
-    students: students ?? [],
-    subjects: subjects ?? [],
-    classes: classes ?? [],
-    sections: sections ?? [],
-    marks: marks ?? [],
-  });
 }
 
+/* ══════════════════════════════════════════════════════════════════
+   POST HANDLER
+   ══════════════════════════════════════════════════════════════════ */
 export async function POST(request: Request) {
-  const authResult = await getSchoolContext();
-  if (authResult.status !== 'ok') {
-    return NextResponse.json({ error: 'Unauthorized or unapproved school.' }, { status: 403 });
-  }
-
-  const { context } = authResult;
-  if (!hasModulePermission(context.member, 'exams')) {
-    return NextResponse.json({ error: 'Insufficient permissions for Exams & Results.' }, { status: 403 });
-  }
-
   try {
+    const authResult = await getSchoolContext();
+    if (authResult.status !== 'ok') {
+      return NextResponse.json({ error: 'Unauthorized or unapproved school.' }, { status: 403 });
+    }
+
+    const { context } = authResult;
+    if (!hasModulePermission(context.member, 'exams')) {
+      return NextResponse.json({ error: 'Insufficient permissions for Exams & Results.' }, { status: 403 });
+    }
+
     const body = await request.json();
     const parsed = ExamActionSchema.safeParse(body);
     if (!parsed.success) {
@@ -160,53 +179,122 @@ export async function POST(request: Request) {
       );
     }
 
-    const db = createSupabaseAdminClient() ?? (await createSupabaseServerClient())!;
+    const db = createSupabaseAdminClient() ?? (await createSupabaseServerClient());
+    if (!db) {
+      return NextResponse.json({ error: 'Database connection unavailable.' }, { status: 503 });
+    }
 
-    if (parsed.data.action === 'create_exam') {
+    const data = parsed.data;
+
+    /* ── CREATE EXAM ── */
+    if (data.action === 'create_exam') {
       const normalizedType =
-        EXAM_TYPE_MAP[parsed.data.exam_type.trim().toLowerCase()] ??
-        (VALID_EXAM_TYPES.includes(parsed.data.exam_type as (typeof VALID_EXAM_TYPES)[number])
-          ? (parsed.data.exam_type as (typeof VALID_EXAM_TYPES)[number])
+        EXAM_TYPE_MAP[data.exam_type.trim().toLowerCase()] ??
+        (VALID_EXAM_TYPES.includes(data.exam_type as (typeof VALID_EXAM_TYPES)[number])
+          ? (data.exam_type as (typeof VALID_EXAM_TYPES)[number])
           : 'Monthly');
 
       const { data: exam, error } = await db
         .from('exams')
         .insert({
           school_id: context.school.id,
-          title: parsed.data.title,
+          title: data.title,
           exam_type: normalizedType,
-          start_date: parsed.data.start_date,
-          end_date: parsed.data.end_date < parsed.data.start_date ? parsed.data.start_date : parsed.data.end_date,
+          start_date: data.start_date,
+          end_date: data.end_date < data.start_date ? data.start_date : data.end_date,
           is_published: false,
+          created_by: context.userId,
+          created_at: new Date().toISOString(),
         })
         .select('*')
         .single();
 
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 400 });
-      }
+      if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+
+      await db.from('audit_logs').insert({
+        school_id: context.school.id,
+        user_id: context.userId,
+        action: 'EXAM_CREATED',
+        table_name: 'exams',
+        record_id: exam.id,
+        new_values: { title: exam.title, exam_type: exam.exam_type },
+        created_at: new Date().toISOString(),
+      });
+
       return NextResponse.json({ success: true, exam });
     }
 
-    if (parsed.data.action === 'delete_exam') {
+    /* ── UPDATE EXAM (NEW) ── */
+    if (data.action === 'update_exam') {
+      const normalizedType =
+        EXAM_TYPE_MAP[data.exam_type.trim().toLowerCase()] ??
+        (VALID_EXAM_TYPES.includes(data.exam_type as (typeof VALID_EXAM_TYPES)[number])
+          ? (data.exam_type as (typeof VALID_EXAM_TYPES)[number])
+          : 'Monthly');
+
+      const { data: exam, error } = await db
+        .from('exams')
+        .update({
+          title: data.title,
+          exam_type: normalizedType,
+          start_date: data.start_date,
+          end_date: data.end_date < data.start_date ? data.start_date : data.end_date,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', data.exam_id)
+        .eq('school_id', context.school.id)
+        .select('*')
+        .single();
+
+      if (error || !exam) {
+        return NextResponse.json({ error: error?.message || 'Exam not found.' }, { status: 404 });
+      }
+
+      await db.from('audit_logs').insert({
+        school_id: context.school.id,
+        user_id: context.userId,
+        action: 'EXAM_UPDATED',
+        table_name: 'exams',
+        record_id: exam.id,
+        new_values: { title: exam.title, exam_type: exam.exam_type },
+        created_at: new Date().toISOString(),
+      });
+
+      return NextResponse.json({ success: true, exam });
+    }
+
+    /* ── DELETE EXAM (FIX: Cascade delete marks + Audit log) ── */
+    if (data.action === 'delete_exam') {
+      // First, delete all marks associated with this exam
+      await db.from('exam_marks').delete().eq('exam_id', data.exam_id).eq('school_id', context.school.id);
+
       const { error } = await db
         .from('exams')
         .delete()
-        .eq('id', parsed.data.exam_id)
+        .eq('id', data.exam_id)
         .eq('school_id', context.school.id);
 
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 400 });
-      }
+      if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+
+      await db.from('audit_logs').insert({
+        school_id: context.school.id,
+        user_id: context.userId,
+        action: 'EXAM_DELETED',
+        table_name: 'exams',
+        record_id: data.exam_id,
+        created_at: new Date().toISOString(),
+      });
+
       return NextResponse.json({ success: true });
     }
 
-    if (parsed.data.action === 'quick_create_subject') {
+    /* ── QUICK CREATE SUBJECT ── */
+    if (data.action === 'quick_create_subject') {
       const { data: existingSub } = await db
         .from('subjects')
         .select('id, name, code')
         .eq('school_id', context.school.id)
-        .ilike('name', parsed.data.name)
+        .ilike('name', data.name)
         .maybeSingle();
 
       if (existingSub) {
@@ -217,88 +305,78 @@ export async function POST(request: Request) {
         .from('subjects')
         .insert({
           school_id: context.school.id,
-          name: parsed.data.name,
-          code: parsed.data.code?.trim() || null,
+          name: data.name,
+          code: data.code?.trim() || null,
         })
         .select('id, name, code')
         .single();
 
       if (error || !subject) {
-        return NextResponse.json(
-          { error: error?.message || 'Unable to create subject.' },
-          { status: 400 }
-        );
+        return NextResponse.json({ error: error?.message || 'Unable to create subject.' }, { status: 400 });
       }
 
       return NextResponse.json({ success: true, subject }, { status: 201 });
     }
 
-    if (parsed.data.action === 'save_marks') {
-      if (parsed.data.obtained_marks > parsed.data.total_marks) {
-        return NextResponse.json(
-          { error: 'Obtained marks cannot exceed total marks.' },
-          { status: 400 }
-        );
+    /* ── SAVE MARKS (Single) ── */
+    if (data.action === 'save_marks') {
+      if (data.obtained_marks > data.total_marks) {
+        return NextResponse.json({ error: 'Obtained marks cannot exceed total marks.' }, { status: 400 });
       }
 
-      await ensurePublicUserProfile(
-        db,
-        context.userId,
-        context.userEmail,
-        context.member.full_name
-      );
+      await ensurePublicUserProfile(db, context.userId, context.userEmail, context.member.full_name);
 
       const passing =
-        parsed.data.passing_marks !== undefined
-          ? Math.min(parsed.data.total_marks, parsed.data.passing_marks)
-          : Math.round(parsed.data.total_marks * 0.33);
-      const effectiveObtained =
-        parsed.data.attendance_status === 'absent' ? 0 : parsed.data.obtained_marks;
-      const grade =
-        parsed.data.attendance_status === 'absent'
-          ? 'F'
-          : computeExamGrade(effectiveObtained, parsed.data.total_marks);
+        data.passing_marks !== undefined
+          ? Math.min(data.total_marks, data.passing_marks)
+          : Math.round(data.total_marks * 0.33);
+      
+      const effectiveObtained = data.attendance_status === 'absent' ? 0 : data.obtained_marks;
+      const grade = data.attendance_status === 'absent' ? 'F' : computeExamGrade(effectiveObtained, data.total_marks);
 
       const { data: existing } = await db
         .from('exam_marks')
         .select('id')
         .eq('school_id', context.school.id)
-        .eq('exam_id', parsed.data.exam_id)
-        .eq('student_id', parsed.data.student_id)
-        .eq('subject_id', parsed.data.subject_id)
+        .eq('exam_id', data.exam_id)
+        .eq('student_id', data.student_id)
+        .eq('subject_id', data.subject_id)
         .maybeSingle();
 
-      const payload = {
+      const payload: Record<string, unknown> = {
         school_id: context.school.id,
-        exam_id: parsed.data.exam_id,
-        student_id: parsed.data.student_id,
-        subject_id: parsed.data.subject_id,
-        total_marks: parsed.data.total_marks,
+        exam_id: data.exam_id,
+        student_id: data.student_id,
+        subject_id: data.subject_id,
+        total_marks: data.total_marks,
         obtained_marks: effectiveObtained,
         passing_marks: passing,
-        attendance_status: parsed.data.attendance_status,
+        attendance_status: data.attendance_status,
         grade,
-        remarks: parsed.data.remarks?.trim() || null,
+        remarks: data.remarks?.trim() || null,
         entered_by: context.userId,
         updated_at: new Date().toISOString(),
       };
+
+      // Add new fields if supported by schema
+      if ('grace_marks' in data) payload.grace_marks = data.grace_marks || 0;
+      if ('re_evaluation' in data) payload.re_evaluation = data.re_evaluation || false;
 
       const { data: mark, error } = existing
         ? await db.from('exam_marks').update(payload).eq('id', existing.id).select('*').single()
         : await db.from('exam_marks').insert(payload).select('*').single();
 
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 400 });
-      }
+      if (error) return NextResponse.json({ error: error.message }, { status: 400 });
 
       return NextResponse.json({ success: true, mark });
     }
 
-    if (parsed.data.action === 'bulk_save_marks') {
-      const { exam_id, subject_id, total_marks, rows } = parsed.data;
+    /* ── BULK SAVE MARKS ── */
+    if (data.action === 'bulk_save_marks') {
+      const { exam_id, subject_id, total_marks, rows } = data;
       const passing =
-        parsed.data.passing_marks !== undefined
-          ? Math.min(total_marks, parsed.data.passing_marks)
+        data.passing_marks !== undefined
+          ? Math.min(total_marks, data.passing_marks)
           : Math.round(total_marks * 0.33);
 
       for (const row of rows) {
@@ -310,12 +388,7 @@ export async function POST(request: Request) {
         }
       }
 
-      await ensurePublicUserProfile(
-        db,
-        context.userId,
-        context.userEmail,
-        context.member.full_name
-      );
+      await ensurePublicUserProfile(db, context.userId, context.userEmail, context.member.full_name);
 
       const studentIds = rows.map((r) => r.student_id);
       const { data: existingRows } = await db
@@ -336,12 +409,9 @@ export async function POST(request: Request) {
 
       for (const row of rows) {
         const effectiveObtained = row.attendance_status === 'absent' ? 0 : row.obtained_marks;
-        const grade =
-          row.attendance_status === 'absent'
-            ? 'F'
-            : computeExamGrade(effectiveObtained, total_marks);
+        const grade = row.attendance_status === 'absent' ? 'F' : computeExamGrade(effectiveObtained, total_marks);
 
-        const basePayload = {
+        const basePayload: Record<string, unknown> = {
           school_id: context.school.id,
           exam_id,
           student_id: row.student_id,
@@ -356,6 +426,9 @@ export async function POST(request: Request) {
           updated_at: now,
         };
 
+        if ('grace_marks' in row) basePayload.grace_marks = row.grace_marks || 0;
+        if ('re_evaluation' in row) basePayload.re_evaluation = row.re_evaluation || false;
+
         const existingId = existingMap.get(row.student_id);
         if (existingId) {
           toUpdate.push({ id: existingId, payload: basePayload });
@@ -366,25 +439,17 @@ export async function POST(request: Request) {
 
       if (toInsert.length > 0) {
         const { error: insErr } = await db.from('exam_marks').insert(toInsert);
-        if (insErr) {
-          return NextResponse.json({ error: insErr.message }, { status: 400 });
-        }
+        if (insErr) return NextResponse.json({ error: insErr.message }, { status: 400 });
       }
 
       if (toUpdate.length > 0) {
         const updateResults = await Promise.all(
           toUpdate.map((u) =>
-            db
-              .from('exam_marks')
-              .update(u.payload)
-              .eq('id', u.id)
-              .eq('school_id', context.school.id)
+            db.from('exam_marks').update(u.payload).eq('id', u.id).eq('school_id', context.school.id)
           )
         );
         const firstErr = updateResults.find((r) => r.error)?.error;
-        if (firstErr) {
-          return NextResponse.json({ error: firstErr.message }, { status: 400 });
-        }
+        if (firstErr) return NextResponse.json({ error: firstErr.message }, { status: 400 });
       }
 
       return NextResponse.json({
@@ -395,35 +460,49 @@ export async function POST(request: Request) {
       });
     }
 
-    if (parsed.data.action === 'delete_mark') {
+    /* ── DELETE MARK (FIX: Audit log) ── */
+    if (data.action === 'delete_mark') {
+      const { data: markToDelete } = await db.from('exam_marks').select('exam_id, student_id').eq('id', data.mark_id).single();
+      
       const { error } = await db
         .from('exam_marks')
         .delete()
-        .eq('id', parsed.data.mark_id)
+        .eq('id', data.mark_id)
         .eq('school_id', context.school.id);
 
-      if (error) {
-        return NextResponse.json({ error: error.message }, { status: 400 });
+      if (error) return NextResponse.json({ error: error.message }, { status: 400 });
+
+      if (markToDelete) {
+        await db.from('audit_logs').insert({
+          school_id: context.school.id,
+          user_id: context.userId,
+          action: 'MARK_DELETED',
+          table_name: 'exam_marks',
+          record_id: data.mark_id,
+          new_values: { exam_id: markToDelete.exam_id, student_id: markToDelete.student_id },
+          created_at: new Date().toISOString(),
+        });
       }
+
       return NextResponse.json({ success: true });
     }
 
+    /* ── TOGGLE PUBLISH ── */
     const { data: updatedExam, error } = await db
       .from('exams')
       .update({
-        is_published: parsed.data.is_published,
-        published_at: parsed.data.is_published ? new Date().toISOString() : null,
+        is_published: data.is_published,
+        published_at: data.is_published ? new Date().toISOString() : null,
+        updated_at: new Date().toISOString(),
       })
-      .eq('id', parsed.data.exam_id)
+      .eq('id', data.exam_id)
       .eq('school_id', context.school.id)
       .select('*')
       .single();
 
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 400 });
-    }
+    if (error) return NextResponse.json({ error: error.message }, { status: 400 });
 
-    if (parsed.data.is_published && updatedExam) {
+    if (data.is_published && updatedExam) {
       await db.from('notifications').insert({
         school_id: context.school.id,
         target_audience: 'Students',
@@ -432,6 +511,15 @@ export async function POST(request: Request) {
         body: `Results for ${updatedExam.title} are now published and visible in the Student App.`,
         metadata: { exam_id: updatedExam.id },
         is_read: false,
+      });
+
+      await db.from('audit_logs').insert({
+        school_id: context.school.id,
+        user_id: context.userId,
+        action: 'EXAM_PUBLISHED',
+        table_name: 'exams',
+        record_id: updatedExam.id,
+        created_at: new Date().toISOString(),
       });
     }
 

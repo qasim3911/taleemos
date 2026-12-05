@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
 import { useSchool } from '@/components/dashboard/school-context-provider';
@@ -13,6 +13,7 @@ import {
   CalendarClock,
   CheckCircle2,
   CreditCard,
+  History,
   Plus,
   Receipt,
   RotateCcw,
@@ -21,6 +22,7 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 
 interface VoucherRow {
@@ -33,6 +35,7 @@ interface VoucherRow {
   className: string;
   studentUserId: string | null;
   studentAppEnabled: boolean;
+  studentAppBlocked: boolean;
   billing_month: string;
   issue_date: string;
   due_date: string;
@@ -55,6 +58,7 @@ interface PaymentRow {
   payment_method: string;
   transaction_ref: string | null;
   paid_at: string;
+  status?: string;
 }
 
 interface StudentBrief {
@@ -86,8 +90,60 @@ interface FeeAutoSettings {
   sync_to_student_app: boolean;
 }
 
+/* ── FIX #1: Local date helpers (UTC timezone bug khatam) ── */
+const getLocalDate = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+};
+
+const getLocalMonth = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+};
+
+/* ── FIX #7: Status normalization ── */
+const normalizeStatus = (s: string): string => {
+  const st = (s || 'unpaid').toLowerCase().trim();
+  if (['paid', 'settled', 'completed'].includes(st)) return 'paid';
+  if (['partial', 'partially_paid'].includes(st)) return 'partial';
+  if (['overdue', 'late'].includes(st)) return 'overdue';
+  if (['cancelled', 'canceled', 'void', 'waived'].includes(st)) return 'cancelled';
+  return 'unpaid';
+};
+
+/* ── FIX #13: Safe date formatter (Invalid Date khatam) ── */
+const formatDate = (v: unknown): string => {
+  if (v == null) return 'No date';
+  const s = String(v).trim();
+  if (!s) return 'No date';
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return 'No date';
+  return d.toLocaleDateString('en-PK', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Asia/Karachi',
+  });
+};
+
+const formatDateTime = (v: unknown): string => {
+  if (v == null) return 'No date';
+  const s = String(v).trim();
+  if (!s) return 'No date';
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return 'No date';
+  return d.toLocaleString('en-PK', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'Asia/Karachi',
+  });
+};
+
 function VoucherStatusBadge({ status }: { status: string }) {
-  const s = (status || 'unpaid').toLowerCase();
+  const s = normalizeStatus(status);
   const cls =
     s === 'paid'
       ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-900'
@@ -95,11 +151,53 @@ function VoucherStatusBadge({ status }: { status: string }) {
         ? 'bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-900'
         : s === 'overdue'
           ? 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border-red-200 dark:border-red-900'
-          : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-900';
+          : s === 'cancelled'
+            ? 'bg-slate-50 dark:bg-slate-950/40 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-900'
+            : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-900';
 
   return (
     <span className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-semibold capitalize ${cls}`}>
       {s}
+    </span>
+  );
+}
+
+/* ── FIX #9: 3-state app sync badge ── */
+function AppSyncBadge({ userId, enabled, blocked }: { userId: string | null; enabled: boolean; blocked: boolean }) {
+  if (!userId) {
+    return (
+      <Link
+        href="/dashboard/app-access/students"
+        className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:underline"
+      >
+        <Smartphone className="h-3 w-3" />
+        Not Linked
+      </Link>
+    );
+  }
+  if (blocked) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300">
+        <Smartphone className="h-3 w-3" />
+        Blocked
+      </span>
+    );
+  }
+  if (!enabled) {
+    return (
+      <Link
+        href="/dashboard/app-access/students"
+        className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:underline"
+      >
+        <Smartphone className="h-3 w-3" />
+        Disabled
+      </Link>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
+      <Smartphone className="h-3 w-3" />
+      Synced
     </span>
   );
 }
@@ -112,7 +210,7 @@ export default function FeesFinancePage() {
     Array<
       Omit<
         VoucherRow,
-        'studentName' | 'admissionNo' | 'classId' | 'className' | 'studentUserId' | 'studentAppEnabled'
+        'studentName' | 'admissionNo' | 'classId' | 'className' | 'studentUserId' | 'studentAppEnabled' | 'studentAppBlocked'
       >
     >
   >([]);
@@ -123,7 +221,7 @@ export default function FeesFinancePage() {
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const [activeView, setActiveView] = useState<'vouchers' | 'receipts' | 'rates'>('vouchers');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'unpaid' | 'partial' | 'paid' | 'overdue'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'unpaid' | 'partial' | 'paid' | 'overdue' | 'cancelled'>('all');
   const [monthFilter, setMonthFilter] = useState<string>('all');
   const [classFilter, setClassFilter] = useState<string>('all');
 
@@ -131,13 +229,15 @@ export default function FeesFinancePage() {
   const [payTarget, setPayTarget] = useState<VoucherRow | null>(null);
   const [openAutoModal, setOpenAutoModal] = useState(false);
   const [openSettingsModal, setOpenSettingsModal] = useState(false);
+  const [openHistoryModal, setOpenHistoryModal] = useState<VoucherRow | null>(null);
   const [autoBusy, setAutoBusy] = useState(false);
-  const [autoMonth, setAutoMonth] = useState(new Date().toISOString().slice(0, 7));
+  const [autoMonth, setAutoMonth] = useState(getLocalMonth());
 
   const [rateEdits, setRateEdits] = useState<Record<string, string>>({});
   const [studentRateEdits, setStudentRateEdits] = useState<
     Record<string, { fee: string; discount: string }>
   >({});
+  const [ratesInitialized, setRatesInitialized] = useState(false);
 
   const [feeSettings, setFeeSettings] = useState<FeeAutoSettings>({
     auto_generate_monthly: true,
@@ -152,8 +252,8 @@ export default function FeesFinancePage() {
 
   const [vForm, setVForm] = useState({
     student_id: '',
-    billing_month: new Date().toISOString().slice(0, 7),
-    due_date: new Date().toISOString().slice(0, 10),
+    billing_month: getLocalMonth(),
+    due_date: getLocalDate(),
     fee_category: 'Monthly Tuition Fee',
     custom_category: '',
     gross_amount: '3000',
@@ -166,6 +266,9 @@ export default function FeesFinancePage() {
     payment_method: 'Cash' as 'Cash' | 'Bank' | 'JazzCash' | 'Easypaisa',
     transaction_ref: '',
   });
+
+  /* ── FIX #17: Realtime debounce ── */
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const loadData = useCallback(async () => {
     try {
@@ -185,20 +288,24 @@ export default function FeesFinancePage() {
         setFeeSettings(data.settings);
       }
 
-      const nextClassRates: Record<string, string> = {};
-      for (const c of (data.classes ?? []) as ClassBrief[]) {
-        nextClassRates[c.id] = String(Number(c.tuition_fee_pkr || 0));
-      }
-      setRateEdits(nextClassRates);
+      /* ── FIX #3: Rate edits sirf pehli baar set karo ── */
+      if (!ratesInitialized) {
+        const nextClassRates: Record<string, string> = {};
+        for (const c of (data.classes ?? []) as ClassBrief[]) {
+          nextClassRates[c.id] = String(Number(c.tuition_fee_pkr || 0));
+        }
+        setRateEdits(nextClassRates);
 
-      const nextStuRates: Record<string, { fee: string; discount: string }> = {};
-      for (const s of (data.students ?? []) as StudentBrief[]) {
-        nextStuRates[s.id] = {
-          fee: String(Number(s.monthly_fee_pkr || 0)),
-          discount: String(Number(s.discount_pkr || 0)),
-        };
+        const nextStuRates: Record<string, { fee: string; discount: string }> = {};
+        for (const s of (data.students ?? []) as StudentBrief[]) {
+          nextStuRates[s.id] = {
+            fee: String(Number(s.monthly_fee_pkr || 0)),
+            discount: String(Number(s.discount_pkr || 0)),
+          };
+        }
+        setStudentRateEdits(nextStuRates);
+        setRatesInitialized(true);
       }
-      setStudentRateEdits(nextStuRates);
 
       if (data.autoSummary && Number(data.autoSummary.createdCount) > 0) {
         toast({
@@ -210,7 +317,7 @@ export default function FeesFinancePage() {
     } finally {
       setLoading(false);
     }
-  }, [toast]);
+  }, [toast, ratesInitialized]);
 
   useEffect(() => {
     void loadData();
@@ -218,21 +325,30 @@ export default function FeesFinancePage() {
     const supabase = createSupabaseBrowserClient();
     if (!supabase) return;
 
+    /* ── FIX #17: Debounced reload ── */
+    const scheduleReload = () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      debounceRef.current = setTimeout(() => {
+        void loadData();
+      }, 800);
+    };
+
     const channel = supabase
       .channel(`school-fees-${school.id}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'fee_vouchers', filter: `school_id=eq.${school.id}` },
-        () => void loadData()
+        scheduleReload
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'fee_payments', filter: `school_id=eq.${school.id}` },
-        () => void loadData()
+        scheduleReload
       )
       .subscribe();
 
     return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
       supabase.removeChannel(channel);
     };
   }, [loadData, school.id]);
@@ -252,6 +368,7 @@ export default function FeesFinancePage() {
         className: cls?.name || 'Unassigned',
         studentUserId: stu?.user_id || null,
         studentAppEnabled: Boolean(stu?.user_id && stu?.app_access_enabled && !stu?.app_blocked),
+        studentAppBlocked: Boolean(stu?.app_blocked),
       };
     });
   }, [rawVouchers, studentMap, classMap]);
@@ -263,7 +380,7 @@ export default function FeesFinancePage() {
 
   const filteredVouchers = useMemo(() => {
     return vouchers.filter((v) => {
-      const st = (v.status || 'unpaid').toLowerCase();
+      const st = normalizeStatus(v.status);
       if (statusFilter !== 'all' && st !== statusFilter) return false;
       if (monthFilter !== 'all' && v.billing_month !== monthFilter) return false;
       if (classFilter !== 'all' && v.classId !== classFilter) return false;
@@ -286,18 +403,20 @@ export default function FeesFinancePage() {
     let countPartial = 0;
     let countPaid = 0;
     let countOverdue = 0;
+    let countCancelled = 0;
 
     for (const v of scoped) {
       countAll++;
       const total = Number(v.total_amount_pkr || 0);
       const paid = Number(v.paid_amount_pkr || 0);
-      const st = (v.status || 'unpaid').toLowerCase();
+      const st = normalizeStatus(v.status);
       totalBilled += total;
       totalPaid += paid;
       totalPending += Math.max(0, total - paid);
       if (st === 'paid') countPaid++;
       else if (st === 'partial') countPartial++;
       else if (st === 'overdue') countOverdue++;
+      else if (st === 'cancelled') countCancelled++;
       else countUnpaid++;
     }
 
@@ -310,6 +429,7 @@ export default function FeesFinancePage() {
       countPartial,
       countPaid,
       countOverdue,
+      countCancelled,
     };
   }, [vouchers, monthFilter, classFilter]);
 
@@ -325,7 +445,7 @@ export default function FeesFinancePage() {
     setVForm((prev) => ({
       ...prev,
       student_id: studentId,
-      gross_amount: String(baseFee || 3000),
+      gross_amount: String(baseFee || ''),
       discount_amount: String(Number(stu?.discount_pkr || 0)),
     }));
   };
@@ -334,6 +454,14 @@ export default function FeesFinancePage() {
     e.preventDefault();
     setAutoBusy(true);
     try {
+      /* ── FIX #11: NaN validation ── */
+      const gross = Number(vForm.gross_amount);
+      if (Number.isNaN(gross) || gross < 0) {
+        toast({ title: 'Invalid amount', description: 'Please enter a valid gross amount.', variant: 'error' });
+        setAutoBusy(false);
+        return;
+      }
+
       const res = await fetch('/api/fees', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -344,9 +472,10 @@ export default function FeesFinancePage() {
           due_date: vForm.due_date,
           fee_category: vForm.fee_category,
           custom_category: vForm.custom_category,
-          tuition_amount_pkr: Number(vForm.gross_amount || 0),
+          tuition_amount_pkr: gross,
           discount_pkr: Number(vForm.discount_amount || 0),
           fine_pkr: Number(vForm.fine_amount || 0),
+          sync_to_app: feeSettings.sync_to_student_app,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -369,12 +498,21 @@ export default function FeesFinancePage() {
 
   const handleGenerateMonthlyBatch = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    /* ── FIX #5: Existing vouchers check ── */
+    const existingCount = vouchers.filter((v) => v.billing_month === autoMonth).length;
+    if (existingCount > 0) {
+      if (!window.confirm(`${existingCount} vouchers already exist for ${autoMonth}. Generate anyway? (Duplicates will be skipped)`)) {
+        return;
+      }
+    }
+
     setAutoBusy(true);
     try {
       const res = await fetch('/api/fees/auto-generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ billingMonth: autoMonth, force: true }),
+        body: JSON.stringify({ billingMonth: autoMonth, force: false }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -490,10 +628,22 @@ export default function FeesFinancePage() {
     e.preventDefault();
     if (!payTarget) return;
     const amount = Number(payForm.amount_paid);
+
+    /* ── FIX #2: Overpayment validation ── */
     if (amount <= 0) {
       toast({ title: 'Enter a valid payment amount', variant: 'error' });
       return;
     }
+    const balance = Math.max(0, Number(payTarget.total_amount_pkr) - Number(payTarget.paid_amount_pkr));
+    if (amount > balance) {
+      toast({
+        title: `Amount exceeds balance`,
+        description: `Balance is PKR ${balance.toLocaleString()}. You entered PKR ${amount.toLocaleString()}.`,
+        variant: 'error',
+      });
+      return;
+    }
+
     await submitPayment(
       payTarget,
       amount,
@@ -504,6 +654,11 @@ export default function FeesFinancePage() {
   };
 
   const handleMarkUnpaid = async (voucher: VoucherRow) => {
+    /* ── FIX #4: Confirmation dialog ── */
+    if (!window.confirm(`Mark voucher ${voucher.voucher_number} as unpaid? This will reset the payment status.`)) {
+      return;
+    }
+
     setBusyId(voucher.id);
     try {
       const res = await fetch('/api/fees', {
@@ -524,6 +679,14 @@ export default function FeesFinancePage() {
   };
 
   const handleSendReminder = async (target: 'single' | 'all_unpaid', voucherId?: string) => {
+    /* ── FIX #4: Confirmation for bulk reminder ── */
+    if (target === 'all_unpaid') {
+      const unpaidCount = vouchers.filter((v) => normalizeStatus(v.status) !== 'paid').length;
+      if (!window.confirm(`Send fee reminders to ${unpaidCount} unpaid students?`)) {
+        return;
+      }
+    }
+
     setBusyId(voucherId || 'all_reminders');
     try {
       const res = await fetch('/api/fees', {
@@ -552,6 +715,11 @@ export default function FeesFinancePage() {
   };
 
   const handleDeleteVoucher = async (voucher: VoucherRow) => {
+    /* ── FIX #4: Confirmation dialog ── */
+    if (!window.confirm(`Delete voucher ${voucher.voucher_number}? This action cannot be undone.`)) {
+      return;
+    }
+
     setBusyId(voucher.id);
     try {
       const res = await fetch(`/api/fees?id=${encodeURIComponent(voucher.id)}`, {
@@ -575,6 +743,12 @@ export default function FeesFinancePage() {
     feeVal: string,
     discountVal?: string
   ) => {
+    /* ── FIX #14: Empty string validation ── */
+    if (!feeVal.trim()) {
+      toast({ title: 'Fee cannot be empty', description: 'Please enter a valid fee amount.', variant: 'error' });
+      return;
+    }
+
     setBusyId(targetId);
     try {
       const res = await fetch('/api/fees', {
@@ -607,7 +781,7 @@ export default function FeesFinancePage() {
       render: (r) => (
         <div>
           <p className="font-mono-tabular font-semibold text-slate-900 dark:text-white">{r.voucher_number}</p>
-          <p className="font-mono-tabular text-[10px] text-slate-500">Due: {r.due_date}</p>
+          <p className="font-mono-tabular text-[10px] text-slate-500">Due: {formatDate(r.due_date)}</p>
         </div>
       ),
       exportValue: (r) => r.voucher_number,
@@ -662,35 +836,24 @@ export default function FeesFinancePage() {
     {
       key: 'app',
       header: 'Portal Sync',
-      render: (r) =>
-        r.studentAppEnabled ? (
-          <span className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
-            <Smartphone className="h-3 w-3" />
-            Synced
-          </span>
-        ) : (
-          <Link
-            href="/dashboard/app-access/students"
-            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:underline"
-          >
-            <Smartphone className="h-3 w-3" />
-            Not Linked
-          </Link>
-        ),
-      exportValue: (r) => (r.studentAppEnabled ? 'Synced' : 'Not Linked'),
+      render: (r) => (
+        <AppSyncBadge userId={r.studentUserId} enabled={r.studentAppEnabled} blocked={r.studentAppBlocked} />
+      ),
+      exportValue: (r) => (r.studentAppEnabled ? 'Synced' : r.studentAppBlocked ? 'Blocked' : 'Not Linked'),
     },
     {
       key: 'act',
       header: 'Actions',
       align: 'right',
       render: (r) => {
-        const isPaid = r.status?.toLowerCase() === 'paid';
+        const st = normalizeStatus(r.status);
+        const isPaid = st === 'paid';
         const balance = Math.max(0, Number(r.total_amount_pkr) - Number(r.paid_amount_pkr));
         const isBusy = busyId === r.id;
 
         return (
           <div className="flex flex-wrap justify-end gap-1">
-            {!isPaid && (
+            {!isPaid && st !== 'cancelled' && (
               <>
                 <button
                   type="button"
@@ -744,6 +907,16 @@ export default function FeesFinancePage() {
 
             <button
               type="button"
+              onClick={() => setOpenHistoryModal(r)}
+              className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              title="View student fee history"
+            >
+              <History className="h-3 w-3" />
+              History
+            </button>
+
+            <button
+              type="button"
               onClick={() =>
                 generateFeeVoucherPdf(
                   { nameEn: school.name_en, address: school.address, city: school.city, phone: school.phone },
@@ -768,7 +941,7 @@ export default function FeesFinancePage() {
               PDF
             </button>
 
-            {Number(r.paid_amount_pkr) === 0 && (
+            {Number(r.paid_amount_pkr) === 0 && st !== 'cancelled' && (
               <button
                 type="button"
                 disabled={isBusy}
@@ -789,6 +962,26 @@ export default function FeesFinancePage() {
     () => new Map(rawVouchers.map((v) => [v.id, v])),
     [rawVouchers]
   );
+
+  /* ── FIX #18: Fee history data ── */
+  const studentFeeHistory = useMemo(() => {
+    if (!openHistoryModal) return { vouchers: [], payments: [], totalBilled: 0, totalPaid: 0, balance: 0 };
+
+    const studentVouchers = vouchers.filter((v) => v.student_id === openHistoryModal.student_id);
+    const studentPayments = payments.filter((p) => p.student_id === openHistoryModal.student_id);
+
+    const totalBilled = studentVouchers.reduce((sum, v) => sum + Number(v.total_amount_pkr || 0), 0);
+    const totalPaid = studentVouchers.reduce((sum, v) => sum + Number(v.paid_amount_pkr || 0), 0);
+    const balance = Math.max(0, totalBilled - totalPaid);
+
+    return {
+      vouchers: studentVouchers.sort((a, b) => b.billing_month.localeCompare(a.billing_month)),
+      payments: studentPayments.sort((a, b) => b.paid_at.localeCompare(a.paid_at)),
+      totalBilled,
+      totalPaid,
+      balance,
+    };
+  }, [openHistoryModal, vouchers, payments]);
 
   return (
     <div className="space-y-6">
@@ -926,6 +1119,7 @@ export default function FeesFinancePage() {
                 { key: 'partial', label: `Partial (${stats.countPartial})` },
                 { key: 'paid', label: `Paid (${stats.countPaid})` },
                 { key: 'overdue', label: `Overdue (${stats.countOverdue})` },
+                { key: 'cancelled', label: `Cancelled (${stats.countCancelled})` },
               ].map((t) => (
                 <button
                   key={t.key}
@@ -1035,7 +1229,7 @@ export default function FeesFinancePage() {
                           PKR {Number(p.amount_paid).toLocaleString()}
                         </td>
                         <td className="py-2.5 pr-3 text-slate-500">
-                          {new Date(p.paid_at).toLocaleString()}
+                          {formatDateTime(p.paid_at)}
                         </td>
                         <td className="py-2.5 text-right">
                           <button
@@ -1255,6 +1449,23 @@ export default function FeesFinancePage() {
               checked={feeSettings.sync_to_student_app}
               onChange={(e) =>
                 setFeeSettings({ ...feeSettings, sync_to_student_app: e.target.checked })
+              }
+              className="h-4 w-4 accent-teal-700"
+            />
+          </label>
+
+          <label className="flex items-center justify-between rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+            <div>
+              <p className="font-semibold text-slate-900 dark:text-white">Auto-Send Fee Reminders</p>
+              <p className="text-[11px] text-slate-500">
+                Automatically send reminders to students with unpaid challans after due date + grace period.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={feeSettings.auto_reminders}
+              onChange={(e) =>
+                setFeeSettings({ ...feeSettings, auto_reminders: e.target.checked })
               }
               className="h-4 w-4 accent-teal-700"
             />
@@ -1524,6 +1735,102 @@ export default function FeesFinancePage() {
             </button>
           </div>
         </form>
+      </ModalDialog>
+
+      {/* ── FIX #18: Fee History Modal ── */}
+      <ModalDialog
+        open={Boolean(openHistoryModal)}
+        onClose={() => setOpenHistoryModal(null)}
+        title={`Fee History — ${openHistoryModal?.studentName || ''}`}
+      >
+        {openHistoryModal && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-[10px] text-slate-500">Total Billed</p>
+                <p className="font-mono-tabular text-sm font-bold text-slate-900 dark:text-white">
+                  PKR {studentFeeHistory.totalBilled.toLocaleString()}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-[10px] text-slate-500">Total Paid</p>
+                <p className="font-mono-tabular text-sm font-bold text-emerald-700 dark:text-emerald-400">
+                  PKR {studentFeeHistory.totalPaid.toLocaleString()}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3">
+                <p className="text-[10px] text-slate-500">Balance Due</p>
+                <p className="font-mono-tabular text-sm font-bold text-amber-700 dark:text-amber-400">
+                  PKR {studentFeeHistory.balance.toLocaleString()}
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="font-semibold mb-2">Vouchers ({studentFeeHistory.vouchers.length})</h3>
+              <div className="max-h-60 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="bg-slate-50 dark:bg-slate-950 sticky top-0">
+                    <tr>
+                      <th className="px-2 py-1.5">Voucher</th>
+                      <th className="px-2 py-1.5">Month</th>
+                      <th className="px-2 py-1.5 text-right">Amount</th>
+                      <th className="px-2 py-1.5 text-right">Paid</th>
+                      <th className="px-2 py-1.5">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {studentFeeHistory.vouchers.map((v) => (
+                      <tr key={v.id}>
+                        <td className="px-2 py-1.5 font-mono-tabular">{v.voucher_number}</td>
+                        <td className="px-2 py-1.5">{v.billing_month}</td>
+                        <td className="px-2 py-1.5 text-right font-mono-tabular">
+                          {Number(v.total_amount_pkr).toLocaleString()}
+                        </td>
+                        <td className="px-2 py-1.5 text-right font-mono-tabular text-emerald-700 dark:text-emerald-400">
+                          {Number(v.paid_amount_pkr).toLocaleString()}
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <VoucherStatusBadge status={v.status} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {studentFeeHistory.payments.length > 0 && (
+              <div>
+                <h3 className="font-semibold mb-2">Payments ({studentFeeHistory.payments.length})</h3>
+                <div className="max-h-48 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-slate-50 dark:bg-slate-950 sticky top-0">
+                      <tr>
+                        <th className="px-2 py-1.5">Receipt</th>
+                        <th className="px-2 py-1.5">Date</th>
+                        <th className="px-2 py-1.5">Method</th>
+                        <th className="px-2 py-1.5 text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {studentFeeHistory.payments.map((p) => (
+                        <tr key={p.id}>
+                          <td className="px-2 py-1.5 font-mono-tabular">{p.receipt_no}</td>
+                          <td className="px-2 py-1.5">{formatDate(p.paid_at)}</td>
+                          <td className="px-2 py-1.5">{p.payment_method}</td>
+                          <td className="px-2 py-1.5 text-right font-mono-tabular text-emerald-700 dark:text-emerald-400">
+                            {Number(p.amount_paid).toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </ModalDialog>
     </div>
   );

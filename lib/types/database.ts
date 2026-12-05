@@ -54,6 +54,26 @@ export interface SchoolRecord {
   board_type: string;
   tracking_number: string;
   status_reason: string | null;
+  // --- SETTINGS PAGE KE NAYE FIELDS ---
+  school_code?: string | null;
+  website?: string | null;
+  facebook?: string | null;
+  whatsapp?: string | null;
+  default_language?: string | null;
+  timezone?: string | null;
+  fees_enabled?: boolean;
+  transport_enabled?: boolean;
+  library_enabled?: boolean;
+  online_classes_enabled?: boolean;
+  payroll_enabled?: boolean;
+  leave_requests_enabled?: boolean;
+  communication_enabled?: boolean;
+  profile_edit_enabled?: boolean;
+  current_session?: string | null;
+  grading_scale?: string | null;
+  pass_percentage?: number | null;
+  late_threshold_minutes?: number | null;
+  invoice_prefix?: string | null;
 }
 
 export interface SubscriptionPlanRecord {
@@ -83,7 +103,6 @@ export interface SchoolSubscriptionRecord {
   expires_at?: string | null;
   requested_plan_id?: string | null;
   renewal_requested_at?: string | null;
-  // Optional legacy/override compatibility fields
   billing_period?: string | null;
   start_date?: string | null;
   expiry_date?: string | null;
@@ -121,6 +140,8 @@ export interface SchoolEntitlements {
   disabledFeatures: string[];
   isRestricted: boolean;
   restrictionReason: string | null;
+  // --- SETTINGS KE LIYE ---
+  isOwner?: boolean;
 }
 
 export interface SchoolContextData {
@@ -131,4 +152,6 @@ export interface SchoolContextData {
   member: SchoolMemberRecord;
   subscription: SchoolSubscriptionRecord | null;
   entitlements: SchoolEntitlements;
+  // --- SETTINGS KE LIYE ---
+  refreshSchool?: () => Promise<void>;
 }

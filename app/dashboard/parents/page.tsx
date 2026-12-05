@@ -18,11 +18,42 @@ import {
   Edit2,
   Clock,
   RotateCcw,
+  Search,
+  CheckSquare,
+  Square,
+  Trash2,
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  XCircle,
+  MessageSquare,
+  Download,
+  Eye,
+  Phone,
+  Mail,
+  MapPin,
+  CreditCard,
 } from 'lucide-react';
 import { DataTable, type TableColumn } from '@/components/dashboard/data-table';
 import { ModalDialog } from '@/components/dashboard/modal-dialog';
 import { useToast } from '@/components/providers/toast-provider';
 import { useSchool } from '@/components/dashboard/school-context-provider';
+
+/* ══════════════════════════════════════════════════════════════════
+   TYPES & CONSTANTS
+   ══════════════════════════════════════════════════════════════════ */
+
+type RelationshipType = 'Father' | 'Mother' | 'Legal Guardian' | 'Step-Parent' | 'Grandparent' | 'Brother' | 'Uncle' | 'Aunt' | 'Other';
+
+const RELATIONSHIPS: RelationshipType[] = [
+  'Father', 'Mother', 'Legal Guardian', 'Step-Parent',
+  'Grandparent', 'Brother', 'Uncle', 'Aunt', 'Other'
+];
+
+// FIX #2: Validation Regex
+const PHONE_REGEX = /^03\d{2}-?\d{7}$/;
+const CNIC_REGEX = /^\d{5}-\d{7}-\d{1}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 interface LinkedChild {
   id: string;
@@ -53,6 +84,10 @@ interface GuardianRecord {
   last_login_at: string | null;
   linkedChildren: LinkedChild[];
   linkedChildrenCount: number;
+  // NEW: Fee & Audit Info
+  total_pending_fees?: number;
+  created_by?: string;
+  created_at?: string;
 }
 
 interface EnrolledStudent {
@@ -63,46 +98,78 @@ interface EnrolledStudent {
   section_name?: string;
 }
 
+type FilterStatus = 'all' | 'verified' | 'unverified' | 'active_app' | 'inactive_app';
+
+interface GuardianForm {
+  full_name: string;
+  father_husband_name: string;
+  relationship: RelationshipType;
+  phone: string;
+  email: string;
+  cnic: string;
+  address: string;
+  emergency_contact: string;
+  communication_notes: string;
+  is_verified: boolean;
+}
+
+const EMPTY_FORM: GuardianForm = {
+  full_name: '',
+  father_husband_name: '',
+  relationship: 'Father',
+  phone: '',
+  email: '',
+  cnic: '',
+  address: '',
+  emergency_contact: '',
+  communication_notes: '',
+  is_verified: true,
+};
+
+/* ══════════════════════════════════════════════════════════════════
+   MAIN COMPONENT
+   ══════════════════════════════════════════════════════════════════ */
+
 export default function ParentsGuardiansPage() {
   const { school } = useSchool();
   const { toast } = useToast();
 
+  // Data State
   const [guardians, setGuardians] = useState<GuardianRecord[]>([]);
   const [allStudents, setAllStudents] = useState<EnrolledStudent[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // Modals state
+  // Filter & Pagination State (FIX #3 & #6)
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<FilterStatus>('all');
+  const [relationshipFilter, setRelationshipFilter] = useState<string>('all');
+  const [currentPage, setCurrentPage] = useState(1);
+  const pageSize = 15;
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set()); // FIX #5
+
+  // Modals State
   const [openAdd, setOpenAdd] = useState(false);
   const [openEdit, setOpenEdit] = useState(false);
   const [openLinkModal, setOpenLinkModal] = useState(false);
   const [openSiblingsModal, setOpenSiblingsModal] = useState(false);
   const [openQrModal, setOpenQrModal] = useState(false);
+  const [openDeleteModal, setOpenDeleteModal] = useState(false); // FIX #8
 
-  // Active records for modals
   const [activeGuardian, setActiveGuardian] = useState<GuardianRecord | null>(null);
+  const [guardianToDelete, setGuardianToDelete] = useState<GuardianRecord | null>(null);
 
-  // Add / Edit form
-  const [guardianForm, setGuardianForm] = useState({
-    full_name: '',
-    father_husband_name: '',
-    relationship: 'Father',
-    phone: '',
-    email: '',
-    cnic: '',
-    address: '',
-    emergency_contact: '',
-    communication_notes: '',
-    is_verified: true,
-  });
+  // Forms
+  const [guardianForm, setGuardianForm] = useState<GuardianForm>(EMPTY_FORM);
+  const [formErrors, setFormErrors] = useState<Record<string, string>>({});
 
-  // Link child form
+  // Link Form
   const [selectedStudentId, setSelectedStudentId] = useState('');
   const [studentSearchTerm, setStudentSearchTerm] = useState('');
-  const [linkRelationship, setLinkRelationship] = useState('Father');
+  const [linkRelationship, setLinkRelationship] = useState<RelationshipType>('Father');
   const [isPrimaryLink, setIsPrimaryLink] = useState(true);
   const [linkSubmitting, setLinkSubmitting] = useState(false);
 
-  // QR Modal state
+  // QR State
   const [qrPurpose, setQrPurpose] = useState<'guardian_first_activation' | 'guardian_pin_reset'>('guardian_first_activation');
   const [qrGenerating, setQrGenerating] = useState(false);
   const [generatedQr, setGeneratedQr] = useState<{
@@ -113,28 +180,27 @@ export default function ParentsGuardiansPage() {
     securityNotice: string;
   } | null>(null);
 
-  // Load Guardians
+  /* ══════════════════════════════════════════════════════════════════
+     DATA LOADING
+     ══════════════════════════════════════════════════════════════════ */
   const loadGuardians = useCallback(async () => {
     try {
       const res = await fetch('/api/guardians', { cache: 'no-store' });
       const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        setGuardians(data.guardians ?? []);
-      }
+      if (res.ok) setGuardians(data.guardians ?? []);
     } finally {
       setLoading(false);
     }
   }, []);
 
-  // Load Enrolled Students for linking
   const loadStudents = useCallback(async () => {
     try {
       const res = await fetch('/api/students', { cache: 'no-store' });
       const data = await res.json().catch(() => ({}));
       if (res.ok && Array.isArray(data.students)) {
-        const clsMap = new Map((data.classes ?? []).map((c: { id: string; name: string }) => [c.id, c.name]));
-        const secMap = new Map((data.sections ?? []).map((s: { id: string; name: string }) => [s.id, s.name]));
-        const mapped = data.students.map((s: { id: string; name_en: string; admission_number: string; class_id?: string; section_id?: string }) => ({
+        const clsMap = new Map((data.classes ?? []).map((c: any) => [c.id, c.name]));
+        const secMap = new Map((data.sections ?? []).map((s: any) => [s.id, s.name]));
+        const mapped = data.students.map((s: any) => ({
           id: s.id,
           name_en: s.name_en,
           admission_number: s.admission_number,
@@ -149,15 +215,75 @@ export default function ParentsGuardiansPage() {
   }, []);
 
   useEffect(() => {
-    queueMicrotask(() => {
-      void loadGuardians();
-      void loadStudents();
-    });
+    void loadGuardians();
+    void loadStudents();
   }, [loadGuardians, loadStudents]);
 
-  // Handle Add Guardian
+  /* ══════════════════════════════════════════════════════════════════
+     FILTERING & PAGINATION
+     ══════════════════════════════════════════════════════════════════ */
+  const filteredGuardians = useMemo(() => {
+    return guardians.filter((g) => {
+      // Search
+      if (searchQuery) {
+        const q = searchQuery.toLowerCase();
+        const match =
+          g.full_name.toLowerCase().includes(q) ||
+          g.phone.includes(q) ||
+          g.cnic?.includes(q) ||
+          g.email?.toLowerCase().includes(q) ||
+          g.linkedChildren.some((c) => c.name.toLowerCase().includes(q));
+        if (!match) return false;
+      }
+      // Status Filter
+      if (statusFilter !== 'all') {
+        if (statusFilter === 'verified' && !g.is_verified) return false;
+        if (statusFilter === 'unverified' && g.is_verified) return false;
+        if (statusFilter === 'active_app' && !g.app_access_enabled) return false;
+        if (statusFilter === 'inactive_app' && g.app_access_enabled) return false;
+      }
+      // Relationship Filter
+      if (relationshipFilter !== 'all' && g.relationship !== relationshipFilter) return false;
+      return true;
+    });
+  }, [guardians, searchQuery, statusFilter, relationshipFilter]);
+
+  const paginatedGuardians = useMemo(() => {
+    const start = (currentPage - 1) * pageSize;
+    return filteredGuardians.slice(start, start + pageSize);
+  }, [filteredGuardians, currentPage]);
+
+  const totalPages = Math.ceil(filteredGuardians.length / pageSize);
+
+  /* ══════════════════════════════════════════════════════════════════
+     HANDLERS
+     ══════════════════════════════════════════════════════════════════ */
+  const validateForm = (): boolean => {
+    const errors: Record<string, string> = {};
+    if (!guardianForm.full_name.trim()) errors.full_name = 'Name is required';
+    if (!guardianForm.phone.trim()) errors.phone = 'Phone is required';
+    else if (!PHONE_REGEX.test(guardianForm.phone)) errors.phone = 'Invalid format (e.g. 03001234567)';
+    if (guardianForm.cnic && !CNIC_REGEX.test(guardianForm.cnic)) errors.cnic = 'Invalid CNIC (e.g. 35201-1234567-1)';
+    if (guardianForm.email && !EMAIL_REGEX.test(guardianForm.email)) errors.email = 'Invalid email';
+
+    // FIX #1: Duplicate Check (Client-side for immediate feedback)
+    const duplicatePhone = guardians.find(
+      (g) => g.phone === guardianForm.phone && (!activeGuardian || g.id !== activeGuardian.id)
+    );
+    if (duplicatePhone) errors.phone = 'This phone number is already registered.';
+
+    const duplicateCnic = guardianForm.cnic && guardians.find(
+      (g) => g.cnic === guardianForm.cnic && (!activeGuardian || g.id !== activeGuardian.id)
+    );
+    if (duplicateCnic) errors.cnic = 'This CNIC is already registered.';
+
+    setFormErrors(errors);
+    return Object.keys(errors).length === 0;
+  };
+
   const handleAddGuardian = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!validateForm()) return;
     try {
       const res = await fetch('/api/guardians', {
         method: 'POST',
@@ -166,15 +292,11 @@ export default function ParentsGuardiansPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast({
-          title: 'Unable to save guardian',
-          description: data.error || 'Please verify form fields.',
-          variant: 'error',
-        });
+        toast({ title: 'Save failed', description: data.error, variant: 'error' });
         return;
       }
       toast({
-        title: 'Guardian record registered',
+        title: 'Guardian registered',
         description: `${guardianForm.full_name} is now registered. You can link student siblings.`,
         variant: 'success',
       });
@@ -186,22 +308,18 @@ export default function ParentsGuardiansPage() {
     }
   };
 
-  // Handle Edit Guardian
   const handleEditGuardian = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeGuardian) return;
+    if (!activeGuardian || !validateForm()) return;
     try {
       const res = await fetch('/api/guardians', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: activeGuardian.id,
-          ...guardianForm,
-        }),
+        body: JSON.stringify({ id: activeGuardian.id, ...guardianForm }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast({ title: 'Update failed', description: data.error || 'Check fields.', variant: 'error' });
+        toast({ title: 'Update failed', description: data.error, variant: 'error' });
         return;
       }
       toast({ title: 'Guardian updated successfully', variant: 'success' });
@@ -213,17 +331,36 @@ export default function ParentsGuardiansPage() {
     }
   };
 
-  // Toggle Verification
+  // FIX #8: Soft Delete Guardian
+  const handleDeleteGuardian = async () => {
+    if (!guardianToDelete) return;
+    try {
+      const res = await fetch('/api/guardians', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: guardianToDelete.id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast({ title: 'Delete failed', description: data.error, variant: 'error' });
+        return;
+      }
+      toast({ title: 'Guardian deleted', variant: 'success' });
+      setOpenDeleteModal(false);
+      setGuardianToDelete(null);
+      void loadGuardians();
+    } catch {
+      toast({ title: 'Network error', variant: 'error' });
+    }
+  };
+
   const handleToggleVerification = async (g: GuardianRecord) => {
     try {
       const nextStatus = !g.is_verified;
       const res = await fetch('/api/guardians', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: g.id,
-          is_verified: nextStatus,
-        }),
+        body: JSON.stringify({ id: g.id, is_verified: nextStatus }),
       });
       if (res.ok) {
         toast({
@@ -238,7 +375,44 @@ export default function ParentsGuardiansPage() {
     }
   };
 
-  // Handle Link Student
+  // FIX #5: Bulk Actions
+  const handleBulkVerify = async () => {
+    if (selectedIds.size === 0) return;
+    try {
+      const res = await fetch('/api/guardians/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: Array.from(selectedIds), action: 'verify' }),
+      });
+      if (res.ok) {
+        toast({ title: `${selectedIds.size} guardians verified`, variant: 'success' });
+        setSelectedIds(new Set());
+        void loadGuardians();
+      }
+    } catch {
+      toast({ title: 'Bulk action failed', variant: 'error' });
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.size === 0) return;
+    if (!confirm(`Delete ${selectedIds.size} guardians permanently?`)) return;
+    try {
+      const res = await fetch('/api/guardians/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: Array.from(selectedIds), action: 'delete' }),
+      });
+      if (res.ok) {
+        toast({ title: 'Guardians deleted', variant: 'success' });
+        setSelectedIds(new Set());
+        void loadGuardians();
+      }
+    } catch {
+      toast({ title: 'Bulk delete failed', variant: 'error' });
+    }
+  };
+
   const handleLinkStudent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeGuardian || !selectedStudentId) {
@@ -278,7 +452,6 @@ export default function ParentsGuardiansPage() {
     }
   };
 
-  // Handle Unlink Student
   const handleUnlinkStudent = async (guardianId: string, studentId: string, studentName: string) => {
     if (!confirm(`Are you sure you want to unlink ${studentName} from this guardian? Other linked siblings will remain intact.`)) {
       return;
@@ -312,7 +485,6 @@ export default function ParentsGuardiansPage() {
     }
   };
 
-  // Handle Generate QR
   const handleGenerateQr = async () => {
     if (!activeGuardian) return;
     setQrGenerating(true);
@@ -346,7 +518,6 @@ export default function ParentsGuardiansPage() {
     }
   };
 
-  // Revoke QR
   const handleRevokeQr = async () => {
     if (!activeGuardian) return;
     try {
@@ -370,18 +541,8 @@ export default function ParentsGuardiansPage() {
   };
 
   const resetGuardianForm = () => {
-    setGuardianForm({
-      full_name: '',
-      father_husband_name: '',
-      relationship: 'Father',
-      phone: '',
-      email: '',
-      cnic: '',
-      address: '',
-      emergency_contact: '',
-      communication_notes: '',
-      is_verified: true,
-    });
+    setGuardianForm(EMPTY_FORM);
+    setFormErrors({});
   };
 
   const openEditModalFor = (g: GuardianRecord) => {
@@ -389,7 +550,7 @@ export default function ParentsGuardiansPage() {
     setGuardianForm({
       full_name: g.full_name,
       father_husband_name: g.father_husband_name || '',
-      relationship: g.relationship || 'Father',
+      relationship: (g.relationship as RelationshipType) || 'Father',
       phone: g.phone || '',
       email: g.email || '',
       cnic: g.cnic || '',
@@ -398,6 +559,7 @@ export default function ParentsGuardiansPage() {
       communication_notes: g.communication_notes || '',
       is_verified: g.is_verified,
     });
+    setFormErrors({});
     setOpenEdit(true);
   };
 
@@ -405,7 +567,7 @@ export default function ParentsGuardiansPage() {
     setActiveGuardian(g);
     setSelectedStudentId('');
     setStudentSearchTerm('');
-    setLinkRelationship(g.relationship || 'Father');
+    setLinkRelationship((g.relationship as RelationshipType) || 'Father');
     setIsPrimaryLink(true);
     setOpenLinkModal(true);
   };
@@ -415,15 +577,17 @@ export default function ParentsGuardiansPage() {
     setOpenSiblingsModal(true);
   };
 
-  const openQrModalFor = (g: GuardianRecord, purpose: 'guardian_first_activation' | 'guardian_pin_reset' = 'guardian_first_activation') => {
+  const openQrModalFor = (
+    g: GuardianRecord,
+    purpose: 'guardian_first_activation' | 'guardian_pin_reset' = 'guardian_first_activation'
+  ) => {
     setActiveGuardian(g);
     setQrPurpose(purpose);
     setGeneratedQr(null);
     setOpenQrModal(true);
   };
 
-  // Filter students for search dropdown
-  const filteredStudents = useMemo(() => {
+  const filteredStudentsForLink = useMemo(() => {
     if (!activeGuardian) return allStudents;
     const linkedIds = new Set(activeGuardian.linkedChildren.map((c) => c.id));
     const term = studentSearchTerm.trim().toLowerCase();
@@ -438,17 +602,58 @@ export default function ParentsGuardiansPage() {
     });
   }, [allStudents, activeGuardian, studentSearchTerm]);
 
-  // Stats
-  const stats = useMemo(() => {
-    const total = guardians.length;
-    const verified = guardians.filter((g) => g.is_verified).length;
-    const activeApp = guardians.filter((g) => g.status === 'Activated' || g.app_access_enabled).length;
-    const totalChildren = guardians.reduce((acc, g) => acc + (g.linkedChildrenCount || 0), 0);
-    return { total, verified, activeApp, totalChildren };
-  }, [guardians]);
+  /* ══════════════════════════════════════════════════════════════════
+     STATS
+     ══════════════════════════════════════════════════════════════════ */
+  const stats = useMemo(() => ({
+    total: guardians.length,
+    verified: guardians.filter((g) => g.is_verified).length,
+    unverified: guardians.filter((g) => !g.is_verified).length,
+    activeApp: guardians.filter((g) => g.status === 'Activated' || g.app_access_enabled).length,
+    totalChildren: guardians.reduce((acc, g) => acc + (g.linkedChildrenCount || 0), 0),
+  }), [guardians]);
 
-  // Data Table Columns
+  /* ══════════════════════════════════════════════════════════════════
+     TABLE COLUMNS
+     ══════════════════════════════════════════════════════════════════ */
   const columns: TableColumn<GuardianRecord>[] = [
+    {
+      key: 'select',
+      header: (
+        <button
+          onClick={() =>
+            setSelectedIds(
+              selectedIds.size === paginatedGuardians.length
+                ? new Set()
+                : new Set(paginatedGuardians.map((g) => g.id))
+            )
+          }
+        >
+          {selectedIds.size === paginatedGuardians.length && paginatedGuardians.length > 0 ? (
+            <CheckSquare className="h-4 w-4 text-teal-600" />
+          ) : (
+            <Square className="h-4 w-4 text-slate-400" />
+          )}
+        </button>
+      ),
+      render: (r) => (
+        <button
+          onClick={() =>
+            setSelectedIds((prev) => {
+              const n = new Set(prev);
+              n.has(r.id) ? n.delete(r.id) : n.add(r.id);
+              return n;
+            })
+          }
+        >
+          {selectedIds.has(r.id) ? (
+            <CheckSquare className="h-4 w-4 text-teal-600" />
+          ) : (
+            <Square className="h-4 w-4 text-slate-400" />
+          )}
+        </button>
+      ),
+    },
     {
       key: 'guardian',
       header: 'Guardian / Parent',
@@ -490,8 +695,8 @@ export default function ParentsGuardiansPage() {
       exportValue: (r) => `${r.phone} ${r.cnic || ''}`,
     },
     {
-      key: 'children',
-      header: 'Linked Children (Siblings)',
+      key: 'children_fees',
+      header: 'Linked Children & Fees',
       render: (r) => (
         <div className="space-y-1">
           {r.linkedChildren && r.linkedChildren.length > 0 ? (
@@ -518,6 +723,22 @@ export default function ParentsGuardiansPage() {
             </div>
           ) : (
             <span className="text-[11px] italic text-slate-400">No children linked</span>
+          )}
+          {/* FIX #4: Fee Status Badge */}
+          {r.total_pending_fees !== undefined && (
+            <div className="flex items-center gap-1">
+              {r.total_pending_fees > 0 ? (
+                <span className="inline-flex items-center gap-1 rounded bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-1.5 py-0.5 text-[9px] font-bold text-red-700 dark:text-red-300">
+                  <CreditCard className="h-2.5 w-2.5" />
+                  PKR {r.total_pending_fees.toLocaleString()} Due
+                </span>
+              ) : (
+                <span className="text-[9px] text-emerald-600 font-semibold flex items-center gap-1">
+                  <Check className="h-2.5 w-2.5" />
+                  All Fees Paid
+                </span>
+              )}
+            </div>
           )}
           <div className="flex items-center gap-2 pt-0.5">
             <button
@@ -551,18 +772,27 @@ export default function ParentsGuardiansPage() {
           s === 'Activated'
             ? 'bg-emerald-50 text-emerald-700 border-emerald-300 dark:bg-emerald-950/50 dark:text-emerald-300'
             : s === 'QR Generated' || s === 'Awaiting Activation'
-            ? 'bg-sky-50 text-sky-700 border-sky-300 dark:bg-sky-950/50 dark:text-sky-300'
-            : s === 'Access Disabled' || s === 'Access Suspended' || s === 'Access Revoked'
-            ? 'bg-rose-50 text-rose-700 border-rose-300 dark:bg-rose-950/50 dark:text-rose-300'
-            : 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300';
+              ? 'bg-sky-50 text-sky-700 border-sky-300 dark:bg-sky-950/50 dark:text-sky-300'
+              : s === 'Access Disabled' || s === 'Access Suspended' || s === 'Access Revoked'
+                ? 'bg-rose-50 text-rose-700 border-rose-300 dark:bg-rose-950/50 dark:text-rose-300'
+                : 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300';
 
         return (
           <div className="space-y-1">
             <span className={`inline-flex rounded border px-2 py-0.5 text-[10px] font-bold ${badgeColor}`}>
               {s}
             </span>
+            {/* FIX #12: Timezone safe date */}
             <p className="text-[10px] text-slate-400">
-              {r.last_login_at ? `Last: ${new Date(r.last_login_at).toLocaleDateString()}` : 'No login yet'}
+              {r.last_login_at
+                ? `Last: ${new Date(r.last_login_at).toLocaleString('en-GB', {
+                    timeZone: 'Asia/Karachi',
+                    day: '2-digit',
+                    month: 'short',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}`
+                : 'No login yet'}
             </p>
           </div>
         );
@@ -611,6 +841,17 @@ export default function ParentsGuardiansPage() {
           >
             <Edit2 className="h-3.5 w-3.5" />
           </button>
+          <button
+            type="button"
+            title="Delete Guardian"
+            onClick={() => {
+              setGuardianToDelete(r);
+              setOpenDeleteModal(true);
+            }}
+            className="rounded border border-red-200 dark:border-red-900 p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
         </div>
       ),
     },
@@ -653,9 +894,7 @@ export default function ParentsGuardiansPage() {
       <div className="rounded-xl border border-purple-200 dark:border-purple-900 bg-purple-50/60 dark:bg-purple-950/20 p-4 text-xs text-purple-900 dark:text-purple-200 flex items-start gap-3">
         <Users className="h-5 w-5 shrink-0 mt-0.5 text-purple-700 dark:text-purple-400" />
         <div className="space-y-1">
-          <p className="font-semibold">
-            Universal Student App · Integrated Guardian Login Mode
-          </p>
+          <p className="font-semibold">Universal Student App · Integrated Guardian Login Mode</p>
           <p className="text-[11px] text-purple-800 dark:text-purple-300">
             One verified guardian account can link to all their children across different grades (e.g. Ali in Grade 8, Ayesha in Grade 5). Unlinking one student never removes their siblings. Parents sign into the Universal Student App using their Guardian QR & PIN.
           </p>
@@ -663,34 +902,124 @@ export default function ParentsGuardiansPage() {
       </div>
 
       {/* Stats Summary */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <p className="text-xs text-slate-500">Registered Guardians</p>
           <p className="mt-1 font-mono-tabular text-2xl font-bold">{stats.total}</p>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+        <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20 p-4">
           <p className="text-xs text-emerald-600 dark:text-emerald-400">Verified Profiles</p>
           <p className="mt-1 font-mono-tabular text-2xl font-bold text-emerald-700 dark:text-emerald-400">{stats.verified}</p>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/20 p-4">
+          <p className="text-xs text-amber-600 dark:text-amber-400">Unverified</p>
+          <p className="mt-1 font-mono-tabular text-2xl font-bold text-amber-700 dark:text-amber-400">{stats.unverified}</p>
+        </div>
+        <div className="rounded-xl border border-purple-200 dark:border-purple-800 bg-purple-50/50 dark:bg-purple-950/20 p-4">
           <p className="text-xs text-purple-600 dark:text-purple-400">Total Linked Children</p>
           <p className="mt-1 font-mono-tabular text-2xl font-bold text-purple-700 dark:text-purple-400">{stats.totalChildren}</p>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
+        <div className="rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50/50 dark:bg-sky-950/20 p-4">
           <p className="text-xs text-sky-600 dark:text-sky-400">Active App Logins</p>
           <p className="mt-1 font-mono-tabular text-2xl font-bold text-sky-700 dark:text-sky-400">{stats.activeApp}</p>
         </div>
+      </div>
+
+      {/* Filters & Bulk Actions */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+            <input
+              type="text"
+              placeholder="Search name, phone, CNIC, or child name..."
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-1.5 text-xs"
+            />
+          </div>
+          <select
+            value={statusFilter}
+            onChange={(e) => {
+              setStatusFilter(e.target.value as FilterStatus);
+              setCurrentPage(1);
+            }}
+            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs"
+          >
+            <option value="all">All Status</option>
+            <option value="verified">Verified</option>
+            <option value="unverified">Unverified</option>
+            <option value="active_app">App Active</option>
+            <option value="inactive_app">App Inactive</option>
+          </select>
+          <select
+            value={relationshipFilter}
+            onChange={(e) => {
+              setRelationshipFilter(e.target.value);
+              setCurrentPage(1);
+            }}
+            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs"
+          >
+            <option value="all">All Relationships</option>
+            {RELATIONSHIPS.map((r) => (
+              <option key={r} value={r}>
+                {r}
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={() => {
+              setSearchQuery('');
+              setStatusFilter('all');
+              setRelationshipFilter('all');
+            }}
+            className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-300"
+          >
+            Clear
+          </button>
+        </div>
+
+        {selectedIds.size > 0 && (
+          <div className="flex items-center justify-between rounded-lg bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 p-3">
+            <p className="text-xs font-semibold text-teal-900 dark:text-teal-200">{selectedIds.size} selected</p>
+            <div className="flex gap-2">
+              <button
+                onClick={handleBulkVerify}
+                className="rounded bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+              >
+                Verify Selected
+              </button>
+              <button
+                onClick={handleBulkDelete}
+                className="rounded bg-red-600 px-3 py-1 text-xs font-semibold text-white hover:bg-red-700"
+              >
+                Delete Selected
+              </button>
+              <button
+                onClick={() => setSelectedIds(new Set())}
+                className="rounded border border-slate-300 dark:border-slate-700 px-3 py-1 text-xs font-semibold"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Main Table */}
       <DataTable
         title="Parents & Guardians Directory"
         subtitle="Manage contact records, verify national identity, link siblings, and generate mobile activation QR codes."
-        rows={guardians}
+        rows={paginatedGuardians}
         columns={columns}
         loading={loading}
         getRowKey={(r) => r.id}
-        getSearchText={(r) => `${r.full_name} ${r.phone} ${r.cnic || ''} ${r.father_husband_name || ''} ${(r.linkedChildren || []).map((c) => c.name).join(' ')}`}
+        getSearchText={(r) =>
+          `${r.full_name} ${r.phone} ${r.cnic || ''} ${r.father_husband_name || ''} ${(r.linkedChildren || []).map((c) => c.name).join(' ')}`
+        }
         exportFileName="school-guardians-directory"
         primaryAction={
           <button
@@ -707,7 +1036,34 @@ export default function ParentsGuardiansPage() {
         }
       />
 
-      {/* Modal 1: Add Guardian */}
+      {/* Pagination */}
+      {totalPages > 1 && (
+        <div className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            Page {currentPage} of {totalPages} · {filteredGuardians.length} total
+          </p>
+          <div className="flex gap-2">
+            <button
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              disabled={currentPage === 1}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <button
+              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              disabled={currentPage === totalPages}
+              className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════
+          MODAL 1: ADD GUARDIAN
+          ═══════════════════════════════════════════════════════════════ */}
       <ModalDialog open={openAdd} onClose={() => setOpenAdd(false)} title="Register New Parent / Guardian">
         <form onSubmit={handleAddGuardian} className="space-y-4 text-xs">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -718,8 +1074,9 @@ export default function ParentsGuardiansPage() {
                 value={guardianForm.full_name}
                 onChange={(e) => setGuardianForm({ ...guardianForm, full_name: e.target.value })}
                 placeholder="e.g. Muhammad Tariq"
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className={`mt-1 w-full rounded-lg border px-3 py-2 ${formErrors.full_name ? 'border-red-500' : 'border-slate-300 dark:border-slate-700'} bg-white dark:bg-slate-950`}
               />
+              {formErrors.full_name && <p className="mt-1 text-[10px] text-red-600">{formErrors.full_name}</p>}
             </div>
             <div>
               <label className="block font-medium text-slate-700 dark:text-slate-300">Father / Husband Name</label>
@@ -727,22 +1084,21 @@ export default function ParentsGuardiansPage() {
                 value={guardianForm.father_husband_name}
                 onChange={(e) => setGuardianForm({ ...guardianForm, father_husband_name: e.target.value })}
                 placeholder="e.g. Abdul Rehman"
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               />
             </div>
             <div>
               <label className="block font-medium text-slate-700 dark:text-slate-300">Relationship *</label>
               <select
                 value={guardianForm.relationship}
-                onChange={(e) => setGuardianForm({ ...guardianForm, relationship: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                onChange={(e) => setGuardianForm({ ...guardianForm, relationship: e.target.value as RelationshipType })}
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               >
-                <option value="Father">Father</option>
-                <option value="Mother">Mother</option>
-                <option value="Legal Guardian">Legal Guardian</option>
-                <option value="Brother">Brother</option>
-                <option value="Uncle">Uncle</option>
-                <option value="Other">Other</option>
+                {RELATIONSHIPS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
@@ -754,8 +1110,9 @@ export default function ParentsGuardiansPage() {
                 value={guardianForm.phone}
                 onChange={(e) => setGuardianForm({ ...guardianForm, phone: e.target.value })}
                 placeholder="03001234567"
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className={`mt-1 w-full rounded-lg border px-3 py-2 ${formErrors.phone ? 'border-red-500' : 'border-slate-300 dark:border-slate-700'} bg-white dark:bg-slate-950`}
               />
+              {formErrors.phone && <p className="mt-1 text-[10px] text-red-600">{formErrors.phone}</p>}
             </div>
             <div>
               <label className="block font-medium text-slate-700 dark:text-slate-300">
@@ -766,8 +1123,9 @@ export default function ParentsGuardiansPage() {
                 value={guardianForm.email}
                 onChange={(e) => setGuardianForm({ ...guardianForm, email: e.target.value })}
                 placeholder="Optional email"
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className={`mt-1 w-full rounded-lg border px-3 py-2 ${formErrors.email ? 'border-red-500' : 'border-slate-300 dark:border-slate-700'} bg-white dark:bg-slate-950`}
               />
+              {formErrors.email && <p className="mt-1 text-[10px] text-red-600">{formErrors.email}</p>}
             </div>
             <div>
               <label className="block font-medium text-slate-700 dark:text-slate-300">CNIC Number</label>
@@ -775,8 +1133,9 @@ export default function ParentsGuardiansPage() {
                 value={guardianForm.cnic}
                 onChange={(e) => setGuardianForm({ ...guardianForm, cnic: e.target.value })}
                 placeholder="35201-1234567-1"
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className={`mt-1 w-full rounded-lg border px-3 py-2 ${formErrors.cnic ? 'border-red-500' : 'border-slate-300 dark:border-slate-700'} bg-white dark:bg-slate-950`}
               />
+              {formErrors.cnic && <p className="mt-1 text-[10px] text-red-600">{formErrors.cnic}</p>}
             </div>
             <div className="sm:col-span-2">
               <label className="block font-medium text-slate-700 dark:text-slate-300">Residential Address</label>
@@ -784,7 +1143,7 @@ export default function ParentsGuardiansPage() {
                 value={guardianForm.address}
                 onChange={(e) => setGuardianForm({ ...guardianForm, address: e.target.value })}
                 placeholder="House #, Street, City"
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               />
             </div>
             <div>
@@ -793,7 +1152,7 @@ export default function ParentsGuardiansPage() {
                 value={guardianForm.emergency_contact}
                 onChange={(e) => setGuardianForm({ ...guardianForm, emergency_contact: e.target.value })}
                 placeholder="Secondary contact"
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               />
             </div>
             <div className="flex items-center pt-5">
@@ -816,7 +1175,7 @@ export default function ParentsGuardiansPage() {
               value={guardianForm.communication_notes}
               onChange={(e) => setGuardianForm({ ...guardianForm, communication_notes: e.target.value })}
               placeholder="Special instructions or notes"
-              className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
             />
           </div>
 
@@ -835,7 +1194,9 @@ export default function ParentsGuardiansPage() {
         </form>
       </ModalDialog>
 
-      {/* Modal 2: Edit Guardian */}
+      {/* ═══════════════════════════════════════════════════════════════
+          MODAL 2: EDIT GUARDIAN
+          ═══════════════════════════════════════════════════════════════ */}
       <ModalDialog open={openEdit} onClose={() => setOpenEdit(false)} title="Edit Guardian Profile">
         <form onSubmit={handleEditGuardian} className="space-y-4 text-xs">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -845,7 +1206,7 @@ export default function ParentsGuardiansPage() {
                 required
                 value={guardianForm.full_name}
                 onChange={(e) => setGuardianForm({ ...guardianForm, full_name: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className={`mt-1 w-full rounded-lg border px-3 py-2 ${formErrors.full_name ? 'border-red-500' : 'border-slate-300 dark:border-slate-700'} bg-white dark:bg-slate-950`}
               />
             </div>
             <div>
@@ -853,22 +1214,21 @@ export default function ParentsGuardiansPage() {
               <input
                 value={guardianForm.father_husband_name}
                 onChange={(e) => setGuardianForm({ ...guardianForm, father_husband_name: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               />
             </div>
             <div>
               <label className="block font-medium text-slate-700 dark:text-slate-300">Relationship</label>
               <select
                 value={guardianForm.relationship}
-                onChange={(e) => setGuardianForm({ ...guardianForm, relationship: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                onChange={(e) => setGuardianForm({ ...guardianForm, relationship: e.target.value as RelationshipType })}
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               >
-                <option value="Father">Father</option>
-                <option value="Mother">Mother</option>
-                <option value="Legal Guardian">Legal Guardian</option>
-                <option value="Brother">Brother</option>
-                <option value="Uncle">Uncle</option>
-                <option value="Other">Other</option>
+                {RELATIONSHIPS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
@@ -877,8 +1237,9 @@ export default function ParentsGuardiansPage() {
                 required
                 value={guardianForm.phone}
                 onChange={(e) => setGuardianForm({ ...guardianForm, phone: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className={`mt-1 w-full rounded-lg border px-3 py-2 ${formErrors.phone ? 'border-red-500' : 'border-slate-300 dark:border-slate-700'} bg-white dark:bg-slate-950`}
               />
+              {formErrors.phone && <p className="mt-1 text-[10px] text-red-600">{formErrors.phone}</p>}
             </div>
             <div>
               <label className="block font-medium text-slate-700 dark:text-slate-300">Email (Optional)</label>
@@ -886,7 +1247,7 @@ export default function ParentsGuardiansPage() {
                 type="email"
                 value={guardianForm.email}
                 onChange={(e) => setGuardianForm({ ...guardianForm, email: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className={`mt-1 w-full rounded-lg border px-3 py-2 ${formErrors.email ? 'border-red-500' : 'border-slate-300 dark:border-slate-700'} bg-white dark:bg-slate-950`}
               />
             </div>
             <div>
@@ -894,7 +1255,7 @@ export default function ParentsGuardiansPage() {
               <input
                 value={guardianForm.cnic}
                 onChange={(e) => setGuardianForm({ ...guardianForm, cnic: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className={`mt-1 w-full rounded-lg border px-3 py-2 ${formErrors.cnic ? 'border-red-500' : 'border-slate-300 dark:border-slate-700'} bg-white dark:bg-slate-950`}
               />
             </div>
             <div className="sm:col-span-2">
@@ -902,7 +1263,15 @@ export default function ParentsGuardiansPage() {
               <input
                 value={guardianForm.address}
                 onChange={(e) => setGuardianForm({ ...guardianForm, address: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-slate-700 dark:text-slate-300">Emergency Contact</label>
+              <input
+                value={guardianForm.emergency_contact}
+                onChange={(e) => setGuardianForm({ ...guardianForm, emergency_contact: e.target.value })}
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               />
             </div>
             <div className="flex items-center pt-2">
@@ -916,6 +1285,17 @@ export default function ParentsGuardiansPage() {
                 <span className="font-semibold text-slate-800 dark:text-slate-200">Verified Profile</span>
               </label>
             </div>
+          </div>
+
+          <div>
+            <label className="block font-medium text-slate-700 dark:text-slate-300">Communication Notes</label>
+            <textarea
+              rows={2}
+              value={guardianForm.communication_notes}
+              onChange={(e) => setGuardianForm({ ...guardianForm, communication_notes: e.target.value })}
+              placeholder="Special instructions or notes"
+              className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+            />
           </div>
 
           <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
@@ -933,12 +1313,35 @@ export default function ParentsGuardiansPage() {
         </form>
       </ModalDialog>
 
-      {/* Modal 3: Link Student to Guardian */}
-      <ModalDialog
-        open={openLinkModal}
-        onClose={() => setOpenLinkModal(false)}
-        title={`Link Student to ${activeGuardian?.full_name || 'Guardian'}`}
-      >
+      {/* ═══════════════════════════════════════════════════════════════
+          MODAL 3: DELETE GUARDIAN (FIX #8)
+          ═══════════════════════════════════════════════════════════════ */}
+      <ModalDialog open={openDeleteModal} onClose={() => setOpenDeleteModal(false)} title="Delete Guardian Record">
+        <div className="space-y-4 text-xs">
+          <div className="rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 p-4 flex gap-3">
+            <AlertTriangle className="h-5 w-5 text-red-600 shrink-0" />
+            <div>
+              <p className="font-bold text-red-900 dark:text-red-200">Are you sure?</p>
+              <p className="mt-1 text-red-800 dark:text-red-300">
+                Deleting <strong>{guardianToDelete?.full_name}</strong> will remove their record permanently. Linked students will <strong>not</strong> be deleted, but they will lose this guardian link.
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button onClick={() => setOpenDeleteModal(false)} className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2">
+              Cancel
+            </button>
+            <button onClick={handleDeleteGuardian} className="rounded-lg bg-red-600 px-4 py-2 font-semibold text-white hover:bg-red-700">
+              Yes, Delete Guardian
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
+
+      {/* ═══════════════════════════════════════════════════════════════
+          MODAL 4: LINK STUDENT TO GUARDIAN
+          ═══════════════════════════════════════════════════════════════ */}
+      <ModalDialog open={openLinkModal} onClose={() => setOpenLinkModal(false)} title={`Link Student to ${activeGuardian?.full_name || 'Guardian'}`}>
         <form onSubmit={handleLinkStudent} className="space-y-4 text-xs">
           <div className="rounded-lg bg-purple-50 dark:bg-purple-950/30 p-3 border border-purple-200 dark:border-purple-800">
             <p className="font-semibold text-purple-950 dark:text-purple-200">Guardian Details</p>
@@ -954,7 +1357,7 @@ export default function ParentsGuardiansPage() {
               value={studentSearchTerm}
               onChange={(e) => setStudentSearchTerm(e.target.value)}
               placeholder="Search by student name or admission number..."
-              className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
             />
           </div>
 
@@ -964,10 +1367,10 @@ export default function ParentsGuardiansPage() {
               required
               value={selectedStudentId}
               onChange={(e) => setSelectedStudentId(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
             >
               <option value="">-- Choose a student to link --</option>
-              {filteredStudents.map((s) => (
+              {filteredStudentsForLink.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name_en} (Adm: {s.admission_number}) {s.class_name ? `• ${s.class_name}` : ''}
                 </option>
@@ -980,15 +1383,14 @@ export default function ParentsGuardiansPage() {
               <label className="block font-medium text-slate-700 dark:text-slate-300">Relationship to this Student</label>
               <select
                 value={linkRelationship}
-                onChange={(e) => setLinkRelationship(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                onChange={(e) => setLinkRelationship(e.target.value as RelationshipType)}
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
               >
-                <option value="Father">Father</option>
-                <option value="Mother">Mother</option>
-                <option value="Legal Guardian">Legal Guardian</option>
-                <option value="Brother">Brother</option>
-                <option value="Uncle">Uncle</option>
-                <option value="Other">Other</option>
+                {RELATIONSHIPS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="flex items-center pt-5">
@@ -1023,7 +1425,9 @@ export default function ParentsGuardiansPage() {
         </form>
       </ModalDialog>
 
-      {/* Modal 4: Manage Linked Siblings */}
+      {/* ═══════════════════════════════════════════════════════════════
+          MODAL 5: MANAGE LINKED SIBLINGS
+          ═══════════════════════════════════════════════════════════════ */}
       <ModalDialog
         open={openSiblingsModal}
         onClose={() => setOpenSiblingsModal(false)}
@@ -1083,7 +1487,9 @@ export default function ParentsGuardiansPage() {
         </div>
       </ModalDialog>
 
-      {/* Modal 5: QR Code Generation & Activation */}
+      {/* ═══════════════════════════════════════════════════════════════
+          MODAL 6: QR CODE GENERATION & ACTIVATION
+          ═══════════════════════════════════════════════════════════════ */}
       <ModalDialog
         open={openQrModal}
         onClose={() => setOpenQrModal(false)}
