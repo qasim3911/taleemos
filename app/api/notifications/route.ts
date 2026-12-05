@@ -6,10 +6,6 @@ import { createSupabaseAdminClient, createSupabaseServerClient } from '@/lib/sup
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-/* ══════════════════════════════════════════════════════════════════
-   CONSTANTS
-   ══════════════════════════════════════════════════════════════════ */
-
 const VALID_CATEGORIES = [
   'attendance',
   'fees',
@@ -63,7 +59,6 @@ const CATEGORY_ALIASES: Record<string, Category> = {
   'leave request': 'leave',
 };
 
-/** Student app ke ASLI routes (homework → daily_homework) */
 const CATEGORY_ROUTE: Record<Category, string> = {
   attendance: 'attendance',
   fees: 'fees',
@@ -115,10 +110,6 @@ const FANOUT_CHUNK = 200;
 const MAX_BULK_DELETE = 100;
 const MAX_ADAPT_ATTEMPTS = 24;
 
-/* ══════════════════════════════════════════════════════════════════
-   SCHEMAS
-   ══════════════════════════════════════════════════════════════════ */
-
 const CreateNotificationSchema = z.object({
   category: z.string().trim().min(1).max(60),
   target_audience: z.string().trim().min(1).max(40).default('students'),
@@ -147,13 +138,6 @@ const DeleteSchema = z.object({
   ids: z.array(z.string().uuid()).max(MAX_BULK_DELETE).optional(),
   hard: z.boolean().optional(),
 });
-
-/* ══════════════════════════════════════════════════════════════════
-   TYPES  —  ✅ TypeScript FIX: `select` ab Builder par hai
-   Supabase ka filter builder update/delete ke baad bhi .select()
-   support karta hai (Prefer: return=representation). Is liye
-   .delete().eq().in().select() chain valid hai.
-   ══════════════════════════════════════════════════════════════════ */
 
 type Row = Record<string, unknown>;
 type PgError = { message?: string; code?: string; details?: string | null; hint?: string | null };
@@ -185,12 +169,7 @@ type Db = {
   };
 };
 
-/* ══════════════════════════════════════════════════════════════════
-   RESPONSE HELPERS
-   ══════════════════════════════════════════════════════════════════ */
-
 const NO_STORE = { headers: { 'Cache-Control': 'no-store, max-age=0' } };
-
 const ok = (payload: Row, status = 200) => NextResponse.json(payload, { status, ...NO_STORE });
 
 const str = (r: Row, ...keys: string[]): string => {
@@ -214,6 +193,15 @@ const bool = (r: Row, ...keys: string[]): boolean | null => {
 const asRows = (data: unknown): Row[] =>
   Array.isArray(data) ? (data as Row[]) : data ? [data as Row] : [];
 
+// FIX: Invalid Date khatam - koi bhi date field ho, sahi ISO ya null
+const normalizeDate = (r: Row): string | null => {
+  const raw = r.created_at ?? r.createdAt ?? r.inserted_at ?? r.updated_at ?? r.sent_at ?? null;
+  if (!raw) return null;
+  const d = new Date(String(raw));
+  if (isNaN(d.getTime())) return null;
+  return d.toISOString();
+};
+
 async function resolveDb(): Promise<Db | null> {
   try {
     const admin = createSupabaseAdminClient();
@@ -232,16 +220,13 @@ function fail(error: PgError | null | undefined, fallback: string, context: stri
   const msg = error?.message ?? '';
   const code = error?.code ?? '';
   console.error(`[notifications:${context}]`, code, msg, error?.details ?? '');
-
   const isRls = code === '42501' || /row-level security|permission denied|insufficient_privilege/i.test(msg);
   const isMissingTable = code === '42P01' || /Could not find the table|PGRST205/i.test(msg);
   const isMissingColumn = code === '42703' || /PGRST204|does not exist/i.test(msg);
   const isDuplicate = code === '23505' || /duplicate key|unique constraint/i.test(msg);
   const isCheck = code === '23514' || /check constraint|invalid input value for enum/i.test(msg);
   const isFk = code === '23503' || /foreign key constraint/i.test(msg);
-
   const detail = process.env.NODE_ENV !== 'production' ? msg : undefined;
-
   if (isRls) return ok({ error: 'Database policy blocked this action.', code: 'rls_denied', detail }, 403);
   if (isMissingTable)
     return ok({ error: 'Notifications storage is not set up yet. Run the notifications migration.', code: 'table_missing', detail }, 501);
@@ -254,10 +239,6 @@ function fail(error: PgError | null | undefined, fallback: string, context: stri
     return ok({ error: 'Referenced student, class or user was not found in this school.', code: 'bad_reference', detail }, 400);
   return ok({ error: fallback, code: 'server_error', detail }, 500);
 }
-
-/* ══════════════════════════════════════════════════════════════════
-   SCHEMA-ADAPTIVE QUERY HELPERS
-   ══════════════════════════════════════════════════════════════════ */
 
 const RE_SCHEMA_CACHE = /Could not find the '([^']+)' column/i;
 const RE_COL_RELATION = /column "([^"]+)" of relation/i;
@@ -282,11 +263,9 @@ async function insertAdaptive(
   const many = Array.isArray(payload);
   let body: Row | Row[] = many ? (payload as Row[]).map((r) => ({ ...r })) : { ...(payload as Row) };
   const dropped: string[] = [];
-
   for (let attempt = 0; attempt < MAX_ADAPT_ATTEMPTS; attempt++) {
     const res = await db.from(table).insert(body).select('*');
     if (!res.error) return { rows: asRows(res.data), dropped, error: null };
-
     const col = extractMissingColumn(res.error.message ?? '');
     const sample = many ? (body as Row[])[0] ?? {} : (body as Row);
     if (col && col in sample) {
@@ -317,11 +296,9 @@ async function updateAdaptive(
 ): Promise<{ rows: Row[]; dropped: string[]; error: PgError | null }> {
   let body: Row = { ...patch };
   const dropped: string[] = [];
-
   for (let attempt = 0; attempt < 12; attempt++) {
     const res = await apply(db.from(table).update(body)).select('*');
     if (!res.error) return { rows: asRows(res.data), dropped, error: null };
-
     const col = extractMissingColumn(res.error.message ?? '');
     if (col && col in body) {
       dropped.push(col);
@@ -343,9 +320,7 @@ async function auditLog(db: Db, schoolId: string, action: string, actorId: strin
       actor_user_id: actorId || null,
       created_at: new Date().toISOString(),
     });
-  } catch {
-    /* audit best-effort */
-  }
+  } catch {}
 }
 
 function sanitizeMetadata(input: unknown): { value: Row; error?: string } {
@@ -380,10 +355,6 @@ function resolveActorId(context: unknown): string {
     str(member ?? {}, 'user_id', 'id')
   );
 }
-
-/* ══════════════════════════════════════════════════════════════════
-   RECIPIENT RESOLUTION
-   ══════════════════════════════════════════════════════════════════ */
 
 interface Recipient {
   userId: string;
@@ -476,7 +447,6 @@ async function resolveRecipients(
       return { recipients: [], total: 0, deliverable: 0, skippedNoAccount: 0, skippedBlocked: 0, warnings: ['recipient_user_id required for individual audience.'] };
     }
     let found: Recipient | null = null;
-
     const studentRows = await selectSchoolRows(db, 'students', schoolId, 'id,user_id,status');
     const sHit = studentRows.find(
       (r) => (uid && str(r, 'user_id') === uid) || (opts.studentId && str(r, 'id') === opts.studentId)
@@ -510,13 +480,8 @@ async function resolveRecipients(
   const unique = new Map<string, Recipient>();
   for (const r of out) if (!unique.has(r.userId)) unique.set(r.userId, r);
   const recipients = [...unique.values()];
-
   return { recipients, total, deliverable: recipients.length, skippedNoAccount, skippedBlocked, warnings };
 }
-
-/* ══════════════════════════════════════════════════════════════════
-   READ RECEIPTS  (shared broadcast row kabhi mutate nahi hoti)
-   ══════════════════════════════════════════════════════════════════ */
 
 async function writeReadReceipts(
   db: Db,
@@ -558,35 +523,25 @@ async function fetchReadOverlay(db: Db, userId: string, ids: string[]): Promise<
   );
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   GET
-   ══════════════════════════════════════════════════════════════════ */
-
 export async function GET(request: Request) {
   try {
     const authResult = await getSchoolContext();
     if (authResult.status !== 'ok') return ok({ error: 'Unauthorized or unapproved school.' }, 403);
-
     const { context } = authResult;
     const schoolId = context.school.id;
     const actorId = resolveActorId(context);
-
     const db = await resolveDb();
     if (!db) return DB_UNAVAILABLE();
-
     const { searchParams } = new URL(request.url);
     const rawLimit = Number.parseInt(searchParams.get('limit') ?? '50', 10);
     const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 50;
     const rawPage = Number.parseInt(searchParams.get('page') ?? '1', 10);
     const page = Number.isFinite(rawPage) ? Math.max(rawPage, 1) : 1;
-
     const scopeParam = (searchParams.get('scope') ?? 'school').toLowerCase();
     const scope = scopeParam === 'mine' || scopeParam === 'all' ? scopeParam : 'school';
-
     if (scope === 'all' && !hasModulePermission(context.member, 'communication')) {
       return ok({ error: "Insufficient permissions to view all recipients' notifications." }, 403);
     }
-
     const categoryRaw = searchParams.get('category');
     const category = categoryRaw ? CATEGORY_ALIASES[categoryRaw.trim().toLowerCase()] ?? null : null;
     const audienceRaw = searchParams.get('audience');
@@ -597,12 +552,10 @@ export async function GET(request: Request) {
     const to = (searchParams.get('to') ?? '').trim().slice(0, 10);
 
     interface Filter { label: string; cols: string[]; build: (b: Builder) => Builder }
-
     const baseFilters: Filter[] = [
       { label: 'school', cols: ['school_id'], build: (b) => b.eq('school_id', schoolId) },
       { label: 'not_deleted', cols: ['is_deleted'], build: (b) => b.is('is_deleted', false) },
     ];
-
     if (scope === 'school') {
       baseFilters.push({
         label: 'scope_school',
@@ -613,7 +566,6 @@ export async function GET(request: Request) {
       if (!actorId) return ok({ error: 'Session user id missing — cannot scope to your notifications.' }, 400);
       baseFilters.push({ label: 'scope_mine', cols: ['recipient_user_id'], build: (b) => b.eq('recipient_user_id', actorId) });
     }
-
     if (category) baseFilters.push({ label: 'category', cols: ['category'], build: (b) => b.eq('category', category) });
     if (audience) baseFilters.push({ label: 'audience', cols: ['target_audience'], build: (b) => b.eq('target_audience', audience) });
     if (from) baseFilters.push({ label: 'from', cols: ['created_at'], build: (b) => b.gte('created_at', `${from}T00:00:00`) });
@@ -667,14 +619,29 @@ export async function GET(request: Request) {
 
     const ids = rows.map((r) => str(r, 'id')).filter(Boolean);
     const overlay = await fetchReadOverlay(db, actorId, ids);
-    const notifications = rows.map((r) => {
+
+    // FIXED: Row[] + normalizeDate - Invalid Date khatam
+    const notifications: Row[] = rows.map((r: Row): Row => {
       const id = str(r, 'id');
       const recipient = str(r, 'recipient_user_id');
       const ownRow = Boolean(actorId) && recipient === actorId;
       const shared = !recipient;
       const isRead = ownRow || !shared ? bool(r, 'is_read') === true : overlay.has(id);
-      return { ...r, is_read: isRead, read_is_personal: shared };
+      const fixedDate = normalizeDate(r);
+      return {
+        ...r,
+        title: str(r, 'title') || 'Notification',
+        body: str(r, 'body', 'message') || '',
+        is_read: isRead,
+        read_is_personal: shared,
+        created_at: fixedDate,
+        createdAt: fixedDate,
+        updated_at: r.updated_at ?? fixedDate,
+      };
     });
+
+    // FIX: total fallback + unread fallback
+    const totalFixed = total ?? notifications.length;
 
     let unreadCount: number | null = null;
     if (statusParam !== 'read') {
@@ -694,68 +661,57 @@ export async function GET(request: Request) {
         break;
       }
     }
+    if (unreadCount === null) {
+      unreadCount = notifications.filter((n: Row) => bool(n, 'is_read') !== true).length;
+    }
 
-    return ok({ notifications, total, page, limit, unread_count: unreadCount, scope, warnings });
+    return ok({ notifications, total: totalFixed, total_count: totalFixed, page, limit, unread_count: unreadCount, scope, warnings });
   } catch (err) {
     console.error('[notifications:GET] unhandled', err);
     return ok({ error: 'Unable to load notifications.', code: 'server_error' }, 500);
   }
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   POST
-   ══════════════════════════════════════════════════════════════════ */
-
 export async function POST(request: Request) {
   try {
     const authResult = await getSchoolContext();
     if (authResult.status !== 'ok') return ok({ error: 'Unauthorized or unapproved school.' }, 403);
-
     const { context } = authResult;
     if (!hasModulePermission(context.member, 'communication')) {
       return ok({ error: 'Insufficient permissions for Notifications.' }, 403);
     }
-
     const schoolId = context.school.id;
     const actorId = resolveActorId(context);
-
     const raw = await request.json().catch(() => null);
     const parsed = CreateNotificationSchema.safeParse(raw);
     if (!parsed.success) {
       return ok({ error: 'Please provide a valid title, message, category and audience.', code: 'validation' }, 400);
     }
     const input = parsed.data;
-
     const category = CATEGORY_ALIASES[input.category.trim().toLowerCase()];
     if (!category) {
       return ok({ error: `Unknown category "${input.category}".`, code: 'invalid_category', allowed: VALID_CATEGORIES }, 400);
     }
-
     const audience = AUDIENCE_ALIASES[input.target_audience.trim().toLowerCase()];
     if (!audience) {
       return ok({ error: `Unknown audience "${input.target_audience}".`, code: 'invalid_audience', allowed: CANONICAL_AUDIENCES }, 400);
     }
-
     if (audience === 'class' && !input.class_id) {
       return ok({ error: 'class_id is required when audience is "class".', code: 'validation' }, 400);
     }
     if (audience === 'individual' && !input.recipient_user_id && !input.student_id) {
       return ok({ error: 'recipient_user_id (or student_id) is required for individual audience.', code: 'validation' }, 400);
     }
-
     const meta = sanitizeMetadata(input.metadata);
     if (meta.error) return ok({ error: meta.error, code: 'metadata_invalid' }, 400);
-
     const db = await resolveDb();
     if (!db) return DB_UNAVAILABLE();
-
     const resolution = await resolveRecipients(db, schoolId, audience, {
       classId: input.class_id ?? null,
       sectionId: input.section_id ?? null,
       recipientUserId: input.recipient_user_id ?? null,
       studentId: input.student_id ?? null,
     });
-
     if (audience === 'individual' && resolution.deliverable === 0) {
       return ok({
         error: 'Recipient not found in this school, or their app account is not linked / is blocked.',
@@ -763,10 +719,7 @@ export async function POST(request: Request) {
         delivery: resolution,
       }, 400);
     }
-
     const route = (input.target_route && input.target_route.trim()) || CATEGORY_ROUTE[category];
-
-    // Dedupe window
     const dedupeRes = await db
       .from('notifications')
       .select('*')
@@ -788,7 +741,6 @@ export async function POST(request: Request) {
         }
       }
     }
-
     const metadata: Row = {
       ...meta.value,
       audience,
@@ -796,7 +748,6 @@ export async function POST(request: Request) {
       sent_by: actorId || null,
       ...(input.idempotency_key ? { idempotency_key: input.idempotency_key } : {}),
     };
-
     const commonRow: Row = {
       school_id: schoolId,
       category,
@@ -814,11 +765,10 @@ export async function POST(request: Request) {
       sent_by: actorId || null,
       is_read: false,
       is_deleted: false,
+      created_at: new Date().toISOString(),
     };
-
     const fanOut = input.fan_out ?? true;
     const droppedAll = new Set<string>();
-
     if (fanOut && resolution.recipients.length > 0) {
       const rowsToInsert: Row[] = resolution.recipients.map((r) => ({
         ...commonRow,
@@ -828,7 +778,6 @@ export async function POST(request: Request) {
         guardian_id: r.guardianId ?? null,
         recipient_role: r.kind,
       }));
-
       const inserted: Row[] = [];
       for (let i = 0; i < rowsToInsert.length; i += FANOUT_CHUNK) {
         const chunk = rowsToInsert.slice(i, i + FANOUT_CHUNK);
@@ -837,9 +786,7 @@ export async function POST(request: Request) {
         if (res.error) return fail(res.error, 'Unable to send notification.', 'POST:fanout');
         inserted.push(...res.rows);
       }
-
       void auditLog(db, schoolId, `Notification sent (${category} → ${audience}, ${inserted.length} recipients)`, actorId);
-
       return ok({
         success: true,
         notification: inserted[0] ?? null,
@@ -855,7 +802,6 @@ export async function POST(request: Request) {
         },
       });
     }
-
     const res = await insertAdaptive(db, 'notifications', {
       ...commonRow,
       recipient_user_id: audience === 'individual' ? resolution.recipients[0]?.userId ?? null : null,
@@ -863,9 +809,7 @@ export async function POST(request: Request) {
     });
     res.dropped.forEach((d) => droppedAll.add(d));
     if (res.error) return fail(res.error, 'Unable to send notification.', 'POST:broadcast');
-
     void auditLog(db, schoolId, `Notification broadcast (${category} → ${audience})`, actorId);
-
     return ok({
       success: true,
       notification: res.rows[0] ?? null,
@@ -889,45 +833,34 @@ export async function POST(request: Request) {
   }
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   PATCH
-   ══════════════════════════════════════════════════════════════════ */
-
 export async function PATCH(request: Request) {
   try {
     const authResult = await getSchoolContext();
     if (authResult.status !== 'ok') return ok({ error: 'Unauthorized or unapproved school.' }, 403);
-
     const { context } = authResult;
     const schoolId = context.school.id;
     const actorId = resolveActorId(context);
     const canManage = hasModulePermission(context.member, 'communication');
-
     const raw = await request.json().catch(() => null);
     const parsed = MarkReadSchema.safeParse(raw);
     if (!parsed.success) return ok({ error: 'Invalid payload for mark-read.', code: 'validation' }, 400);
     const input = parsed.data;
-
     const db = await resolveDb();
     if (!db) return DB_UNAVAILABLE();
 
-    /* ── MARK ALL ─────────────────────────────────────────── */
     if (input.mark_all) {
       if (!canManage) return ok({ error: 'Insufficient permissions to mark all as read.' }, 403);
       if (input.is_read === false) {
         return ok({ error: 'Bulk un-read is not allowed. Mark individual notifications unread instead.', code: 'forbidden_bulk' }, 400);
       }
       if (!actorId) return ok({ error: 'Session user id missing — cannot scope mark-all.', code: 'no_actor' }, 400);
-
       const category = input.category ? CATEGORY_ALIASES[input.category.trim().toLowerCase()] ?? null : null;
-
       let ownFilters: Array<{ cols: string[]; build: (b: Builder) => Builder }> = [
         { cols: ['school_id'], build: (b) => b.eq('school_id', schoolId) },
         { cols: ['recipient_user_id'], build: (b) => b.eq('recipient_user_id', actorId) },
         { cols: ['is_read'], build: (b) => b.or('is_read.is.false,is_read.is.null') },
       ];
       if (category) ownFilters.push({ cols: ['category'], build: (b) => b.eq('category', category) });
-
       let ownUpdated = 0;
       for (let attempt = 0; attempt < 8; attempt++) {
         const res = await updateAdaptive(db, 'notifications', { is_read: true }, (b) => {
@@ -945,40 +878,50 @@ export async function PATCH(request: Request) {
         return fail(res.error, 'Unable to mark notifications as read.', 'PATCH:mark_all');
       }
 
-      let broadcastQuery = db
-        .from('notifications')
-        .select('id')
-        .eq('school_id', schoolId)
-        .is('recipient_user_id', null);
-      if (category) broadcastQuery = broadcastQuery.eq('category', category);
-      const bRes = await broadcastQuery.limit(500);
-      const broadcastIds = bRes.error ? [] : asRows(bRes.data).map((r) => str(r, 'id')).filter(Boolean);
+      // FIX: 500 limit khatam - pagination se sari broadcast IDs lo
+      const broadcastIds: string[] = [];
+      for (let offset = 0; offset < 10000; offset += 500) {
+        let broadcastQuery = db
+          .from('notifications')
+          .select('id')
+          .eq('school_id', schoolId)
+          .is('recipient_user_id', null);
+        if (category) broadcastQuery = broadcastQuery.eq('category', category);
+        const bRes = await broadcastQuery.range(offset, offset + 499);
+        if (bRes.error) break;
+        const pageIds = asRows(bRes.data).map((r) => str(r, 'id')).filter(Boolean);
+        broadcastIds.push(...pageIds);
+        if (pageIds.length < 500) break;
+      }
 
-      const receipts = await writeReadReceipts(db, schoolId, actorId, broadcastIds);
+      let receiptsWritten = 0;
+      const localOnly: string[] = [];
+      for (let i = 0; i < broadcastIds.length; i += 200) {
+        const chunk = broadcastIds.slice(i, i + 200);
+        const receipts = await writeReadReceipts(db, schoolId, actorId, chunk);
+        receiptsWritten += receipts.written;
+        localOnly.push(...receipts.localOnly);
+      }
 
       return ok({
         success: true,
         marked_all: true,
         scope: 'own_rows_and_broadcast_receipts',
         updated_own_rows: ownUpdated,
-        read_receipts_written: receipts.written,
-        local_only_ids: receipts.localOnly,
+        read_receipts_written: receiptsWritten,
+        local_only_ids: localOnly,
       });
     }
 
-    /* ── SINGLE / BULK IDS ────────────────────────────────── */
     const ids: string[] = input.ids ?? (input.id ? [input.id] : []);
     if (ids.length === 0) return ok({ error: 'Provide id, ids, or mark_all.', code: 'validation' }, 400);
-
     const fetchRes = await db.from('notifications').select('*').eq('school_id', schoolId).in('id', ids);
     if (fetchRes.error) return fail(fetchRes.error, 'Unable to load notifications.', 'PATCH:fetch');
     const rows = asRows(fetchRes.data);
     if (rows.length === 0) return ok({ error: 'No matching notification in this school.', code: 'not_found' }, 404);
-
     const ownRows: string[] = [];
     const sharedRows: string[] = [];
     const foreignRows: string[] = [];
-
     for (const r of rows) {
       const id = str(r, 'id');
       const recipient = str(r, 'recipient_user_id');
@@ -986,7 +929,6 @@ export async function PATCH(request: Request) {
       else if (actorId && recipient === actorId) ownRows.push(id);
       else foreignRows.push(id);
     }
-
     if (foreignRows.length > 0) {
       return ok({
         error: 'You cannot change the read state of a notification addressed to another user.',
@@ -994,7 +936,6 @@ export async function PATCH(request: Request) {
         blocked_ids: foreignRows,
       }, 403);
     }
-
     let updated = 0;
     if (ownRows.length > 0) {
       const res = await updateAdaptive(db, 'notifications', { is_read: input.is_read }, (b) =>
@@ -1003,13 +944,11 @@ export async function PATCH(request: Request) {
       if (res.error) return fail(res.error, 'Unable to update notification.', 'PATCH:single');
       updated = res.rows.length;
     }
-
     let receipts = { written: 0, localOnly: [] as string[] };
     if (sharedRows.length > 0) {
       if (input.is_read) {
         receipts = await writeReadReceipts(db, schoolId, actorId, sharedRows);
       } else if (actorId) {
-        // ✅ delete → eq → in → select (Builder par select mojood hai)
         const del = await db
           .from('notification_reads')
           .delete()
@@ -1023,7 +962,6 @@ export async function PATCH(request: Request) {
         receipts = { written: 0, localOnly: sharedRows };
       }
     }
-
     return ok({
       success: true,
       updated_own_rows: updated,
@@ -1038,33 +976,23 @@ export async function PATCH(request: Request) {
   }
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   DELETE
-   ══════════════════════════════════════════════════════════════════ */
-
 export async function DELETE(request: Request) {
   try {
     const authResult = await getSchoolContext();
     if (authResult.status !== 'ok') return ok({ error: 'Unauthorized or unapproved school.' }, 403);
-
     const { context } = authResult;
     if (!hasModulePermission(context.member, 'communication')) {
       return ok({ error: 'Insufficient permissions to delete notifications.' }, 403);
     }
-
     const schoolId = context.school.id;
     const actorId = resolveActorId(context);
-
     const raw = await request.json().catch(() => null);
     const parsed = DeleteSchema.safeParse(raw);
     if (!parsed.success) return ok({ error: 'Provide id or ids to delete.', code: 'validation' }, 400);
-
     const ids: string[] = parsed.data.ids ?? (parsed.data.id ? [parsed.data.id] : []);
     if (ids.length === 0) return ok({ error: 'Provide id or ids to delete.', code: 'validation' }, 400);
-
     const db = await resolveDb();
     if (!db) return DB_UNAVAILABLE();
-
     if (!parsed.data.hard) {
       const soft = await updateAdaptive(
         db,
@@ -1072,7 +1000,6 @@ export async function DELETE(request: Request) {
         { is_deleted: true, deleted_at: new Date().toISOString(), deleted_by: actorId || null },
         (b) => b.eq('school_id', schoolId).in('id', ids)
       );
-
       if (!soft.error && soft.rows.length > 0) {
         void auditLog(db, schoolId, `Notification deleted (${soft.rows.length})`, actorId);
         return ok({ success: true, mode: 'soft', deleted: soft.rows.length });
@@ -1081,20 +1008,15 @@ export async function DELETE(request: Request) {
         return fail(soft.error, 'Unable to delete notification.', 'DELETE:soft');
       }
     }
-
-    // ✅ delete → eq → in → select
     const hard = await db
       .from('notifications')
       .delete()
       .eq('school_id', schoolId)
       .in('id', ids)
       .select('id');
-
     if (hard.error) return fail(hard.error, 'Unable to delete notification.', 'DELETE:hard');
-
     const count = asRows(hard.data).length;
     if (count === 0) return ok({ error: 'No matching notification in this school.', code: 'not_found' }, 404);
-
     void auditLog(db, schoolId, `Notification permanently deleted (${count})`, actorId);
     return ok({ success: true, mode: 'hard', deleted: count });
   } catch (err) {
