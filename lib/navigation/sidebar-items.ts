@@ -23,6 +23,7 @@ export const SIDEBAR_NAV_ITEMS: SidebarNavItem[] = [
   { id: 7, label: 'Student App Access', href: '/dashboard/app-access/students', permissionKey: 'app_access', featureKey: 'student_app', group: 'People & Apps' },
   { id: 32, label: 'Guardian App Access', href: '/dashboard/app-access/guardians', permissionKey: 'app_access', featureKey: 'student_app', group: 'People & Apps' },
   { id: 8, label: 'Mobile App Overview', href: '/dashboard/app-access/overview', permissionKey: 'app_access', group: 'People & Apps' },
+  { id: 35, label: 'ID Cards', href: '/dashboard/id-cards', permissionKey: 'students', group: 'People & Apps' },
   { id: 9, label: 'Academic Sessions', href: '/dashboard/academics/sessions', permissionKey: 'academics', group: 'Academics' },
   { id: 10, label: 'Classes & Sections', href: '/dashboard/academics/classes', permissionKey: 'academics', group: 'Academics' },
   { id: 11, label: 'Subjects', href: '/dashboard/academics/subjects', permissionKey: 'academics', group: 'Academics' },

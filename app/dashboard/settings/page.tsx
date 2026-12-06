@@ -12,6 +12,7 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  Download,
   Eye,
   EyeOff,
   FileText,
@@ -23,11 +24,14 @@ import {
   LogOut,
   Palette,
   Phone,
+  Printer,
+  QrCode,
   Save,
   School,
   Settings2,
   Shield,
   ShieldAlert,
+  Stamp,
   Trash2,
   Upload,
   Users,
@@ -38,7 +42,7 @@ import {
    TYPES
    ══════════════════════════════════════════════════════════════════ */
 
-type TabKey = 'branding' | 'modules' | 'academic' | 'security' | 'danger';
+type TabKey = 'branding' | 'modules' | 'academic' | 'pdf_theme' | 'security' | 'danger';
 
 interface SchoolForm {
   name_en: string;
@@ -72,6 +76,22 @@ interface SchoolForm {
   pass_percentage: number;
   late_threshold_minutes: number;
   invoice_prefix: string;
+  // ═══════════════════════════════════════════════════════════════
+  // PDF & Print Theme Fields (NEW)
+  // ═══════════════════════════════════════════════════════════════
+  pdf_primary_color: string;
+  pdf_secondary_color: string;
+  pdf_header_style: 'simple' | 'bordered' | 'background';
+  pdf_logo_position: 'left' | 'center' | 'right';
+  pdf_font_family: 'helvetica' | 'times' | 'courier' | 'dejavu';
+  pdf_show_qr: boolean;
+  pdf_show_watermark: boolean;
+  pdf_watermark_text: string;
+  pdf_show_urdu: boolean;
+  pdf_show_principal_signature: boolean;
+  pdf_show_school_seal: boolean;
+  pdf_footer_text: string;
+  pdf_verification_url: string;
 }
 
 interface PasswordForm {
@@ -122,12 +142,59 @@ const MODULES: Array<{ key: keyof SchoolForm; label: string; icon: React.Compone
   { key: 'profile_edit_enabled', label: 'Profile Editing', icon: Users, description: 'Allow students to edit profiles' },
 ];
 
+// PDF Theme Presets
+const PDF_PRESETS = [
+  {
+    name: 'Classic Teal',
+    primary: '#0f766e',
+    secondary: '#0f172a',
+  },
+  {
+    name: 'Royal Blue',
+    primary: '#1e40af',
+    secondary: '#1e293b',
+  },
+  {
+    name: 'Maroon Red',
+    primary: '#991b1b',
+    secondary: '#450a0a',
+  },
+  {
+    name: 'Forest Green',
+    primary: '#166534',
+    secondary: '#14532d',
+  },
+  {
+    name: 'Purple Elite',
+    primary: '#6b21a8',
+    secondary: '#3b0764',
+  },
+];
+
+const HEADER_STYLES = [
+  { value: 'simple', label: 'Simple (Text Only)', icon: FileText },
+  { value: 'bordered', label: 'Bordered (With Lines)', icon: Settings2 },
+  { value: 'background', label: 'With Background Color', icon: Palette },
+];
+
+const LOGO_POSITIONS = [
+  { value: 'left', label: 'Left' },
+  { value: 'center', label: 'Center' },
+  { value: 'right', label: 'Right' },
+];
+
+const FONT_FAMILIES = [
+  { value: 'helvetica', label: 'Helvetica (Clean, Modern)' },
+  { value: 'times', label: 'Times New Roman (Formal)' },
+  { value: 'courier', label: 'Courier (Monospace)' },
+  { value: 'dejavu', label: 'DejaVu (Supports Urdu)' },
+];
+
 /* ══════════════════════════════════════════════════════════════════
    UTILITIES
    ══════════════════════════════════════════════════════════════════ */
 
 async function compressLogo(file: File): Promise<File> {
-  // FIX #1: SVG aur GIF ko compress nahi karte
   if (file.type === 'image/svg+xml' || file.type === 'image/gif') return file;
   if (file.size <= 500 * 1024) return file;
 
@@ -149,7 +216,6 @@ async function compressLogo(file: File): Promise<File> {
     if (!ctx) return file;
     ctx.drawImage(bitmap, 0, 0, width, height);
 
-    // FIX #2: WebP try, fail hone par JPEG fallback
     let quality = 0.85;
     let blob: Blob | null = null;
     const mimeTypes = ['image/webp', 'image/jpeg'];
@@ -166,7 +232,6 @@ async function compressLogo(file: File): Promise<File> {
     const ext = mimeTypes[0] === 'image/webp' ? '.webp' : '.jpg';
     return new File([blob], file.name.replace(/\.[^.]+$/, '') + ext, { type: blob.type });
   } finally {
-    // FIX #3: Memory leak fix
     if (bitmap) bitmap.close();
   }
 }
@@ -190,14 +255,14 @@ export default function SchoolSettingsPage() {
   const [activeTab, setActiveTab] = useState<TabKey>('branding');
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
-  // FIX #8: Permission guard
+  // Permission guard
   const canManageSettings = useMemo(() => {
     if (!member) return false;
     const role = member.role_name?.toLowerCase() || '';
     return ['school owner', 'principal', 'admin'].includes(role) || entitlements?.isOwner === true;
   }, [member, entitlements]);
 
-  // FIX #7: Form state with proper initialization
+  // Form state
   const [form, setForm] = useState<SchoolForm>(() => ({
     name_en: school.name_en || '',
     name_ur: school.name_ur || '',
@@ -228,9 +293,23 @@ export default function SchoolSettingsPage() {
     pass_percentage: school.pass_percentage ?? 40,
     late_threshold_minutes: school.late_threshold_minutes ?? 15,
     invoice_prefix: school.invoice_prefix || 'INV',
+    // PDF Theme defaults
+    pdf_primary_color: school.pdf_primary_color || '#0f766e',
+    pdf_secondary_color: school.pdf_secondary_color || '#0f172a',
+    pdf_header_style: school.pdf_header_style || 'bordered',
+    pdf_logo_position: school.pdf_logo_position || 'left',
+    pdf_font_family: school.pdf_font_family || 'helvetica',
+    pdf_show_qr: school.pdf_show_qr ?? true,
+    pdf_show_watermark: school.pdf_show_watermark ?? false,
+    pdf_watermark_text: school.pdf_watermark_text || 'ORIGINAL',
+    pdf_show_urdu: school.pdf_show_urdu ?? false,
+    pdf_show_principal_signature: school.pdf_show_principal_signature ?? true,
+    pdf_show_school_seal: school.pdf_show_school_seal ?? true,
+    pdf_footer_text: school.pdf_footer_text || `This is a computer-generated document. Verify at: ${typeof window !== 'undefined' ? window.location.origin : ''}/verify`,
+    pdf_verification_url: school.pdf_verification_url || '',
   }));
 
-  // FIX #7: Sync form if school prop updates (but only if user hasn't edited)
+  // Sync form if school prop updates
   useEffect(() => {
     if (!hasUnsavedChanges) {
       setForm((prev) => ({
@@ -243,7 +322,7 @@ export default function SchoolSettingsPage() {
     }
   }, [school.name_en, school.name_ur, school.email, school.mobile_number, hasUnsavedChanges]);
 
-  // FIX #10: Unsaved changes warning
+  // Unsaved changes warning
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       if (hasUnsavedChanges) {
@@ -262,6 +341,12 @@ export default function SchoolSettingsPage() {
   const [removeLogo, setRemoveLogo] = useState(false);
   const [compressing, setCompressing] = useState(false);
   const [logoError, setLogoError] = useState(false);
+
+  // PDF Theme Uploads
+  const [principalSigFile, setPrincipalSigFile] = useState<File | null>(null);
+  const [principalSigPreview, setPrincipalSigPreview] = useState<string>(school.principal_signature_url || '');
+  const [schoolSealFile, setSchoolSealFile] = useState<File | null>(null);
+  const [schoolSealPreview, setSchoolSealPreview] = useState<string>(school.school_seal_url || '');
 
   // Password state
   const [pwForm, setPwForm] = useState<PasswordForm>({ currentPassword: '', newPassword: '', confirmPassword: '' });
@@ -291,7 +376,6 @@ export default function SchoolSettingsPage() {
       };
       reader.readAsDataURL(compressed);
     } catch {
-      // FIX #4: Preview update on error
       setLogoFile(file);
       const reader = new FileReader();
       reader.onload = () => { if (typeof reader.result === 'string') setLogoPreview(reader.result); };
@@ -319,9 +403,47 @@ export default function SchoolSettingsPage() {
     setHasUnsavedChanges(true);
   };
 
+  // PDF Theme file handlers
+  const handleSignatureUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      toast({ title: 'Signature too large', description: 'Max 2 MB allowed.', variant: 'error' });
+      return;
+    }
+    setPrincipalSigFile(file);
+    const reader = new FileReader();
+    reader.onload = () => { if (typeof reader.result === 'string') setPrincipalSigPreview(reader.result); };
+    reader.readAsDataURL(file);
+    setHasUnsavedChanges(true);
+  };
+
+  const handleSealUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      toast({ title: 'Seal too large', description: 'Max 2 MB allowed.', variant: 'error' });
+      return;
+    }
+    setSchoolSealFile(file);
+    const reader = new FileReader();
+    reader.onload = () => { if (typeof reader.result === 'string') setSchoolSealPreview(reader.result); };
+    reader.readAsDataURL(file);
+    setHasUnsavedChanges(true);
+  };
+
+  const applyPreset = (preset: typeof PDF_PRESETS[0]) => {
+    setForm((prev) => ({
+      ...prev,
+      pdf_primary_color: preset.primary,
+      pdf_secondary_color: preset.secondary,
+    }));
+    setHasUnsavedChanges(true);
+    toast({ title: `Applied "${preset.name}" preset`, variant: 'success' });
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    // FIX #5: Disable save during compression
     if (compressing) {
       toast({ title: 'Please wait', description: 'Logo is still compressing...', variant: 'info' });
       return;
@@ -359,8 +481,26 @@ export default function SchoolSettingsPage() {
       fd.append('late_threshold_minutes', String(form.late_threshold_minutes));
       fd.append('invoice_prefix', form.invoice_prefix);
       fd.append('remove_logo', removeLogo ? 'true' : 'false');
+      
+      // PDF Theme fields
+      fd.append('pdf_primary_color', form.pdf_primary_color);
+      fd.append('pdf_secondary_color', form.pdf_secondary_color);
+      fd.append('pdf_header_style', form.pdf_header_style);
+      fd.append('pdf_logo_position', form.pdf_logo_position);
+      fd.append('pdf_font_family', form.pdf_font_family);
+      fd.append('pdf_show_qr', String(form.pdf_show_qr));
+      fd.append('pdf_show_watermark', String(form.pdf_show_watermark));
+      fd.append('pdf_watermark_text', form.pdf_watermark_text);
+      fd.append('pdf_show_urdu', String(form.pdf_show_urdu));
+      fd.append('pdf_show_principal_signature', String(form.pdf_show_principal_signature));
+      fd.append('pdf_show_school_seal', String(form.pdf_show_school_seal));
+      fd.append('pdf_footer_text', form.pdf_footer_text);
+      fd.append('pdf_verification_url', form.pdf_verification_url);
+
       if (logoFile) fd.append('logo_file', logoFile);
       else if (!removeLogo && logoUrlInput.trim()) fd.append('logo_url', logoUrlInput.trim());
+      if (principalSigFile) fd.append('principal_signature_file', principalSigFile);
+      if (schoolSealFile) fd.append('school_seal_file', schoolSealFile);
 
       const res = await fetch('/api/school/settings', { method: 'POST', body: fd });
       const data = await res.json().catch(() => ({ error: 'Invalid server response' }));
@@ -372,6 +512,8 @@ export default function SchoolSettingsPage() {
 
       const savedLogoUrl = data.school?.logo_url || '';
       setLogoFile(null);
+      setPrincipalSigFile(null);
+      setSchoolSealFile(null);
       setRemoveLogo(false);
       setLogoPreview(savedLogoUrl);
       setLogoUrlInput(savedLogoUrl);
@@ -397,7 +539,6 @@ export default function SchoolSettingsPage() {
 
     setChangingPw(true);
     try {
-      // FIX #12: Don't send confirmPassword to server
       const res = await fetch('/api/auth/change-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -442,6 +583,7 @@ export default function SchoolSettingsPage() {
     { key: 'branding', label: 'Branding & Contact', icon: Building2 },
     { key: 'modules', label: 'Modules', icon: Settings2 },
     { key: 'academic', label: 'Academic', icon: School },
+    { key: 'pdf_theme', label: 'PDF & Print Themes', icon: Palette },
     { key: 'security', label: 'Security', icon: Shield },
     { key: 'danger', label: 'Danger Zone', icon: AlertTriangle },
   ];
@@ -453,7 +595,7 @@ export default function SchoolSettingsPage() {
         <div>
           <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white">School Settings</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Manage branding, modules, academic config, and security.
+            Manage branding, modules, academic config, PDF themes, and security.
           </p>
         </div>
         {hasUnsavedChanges && (
@@ -711,7 +853,317 @@ export default function SchoolSettingsPage() {
       )}
 
       {/* ═══════════════════════════════════════════════════════════════
-          TAB 4: SECURITY (Password)
+          TAB 4: PDF & PRINT THEMES (NEW)
+          ═══════════════════════════════════════════════════════════════ */}
+      {activeTab === 'pdf_theme' && (
+        <form onSubmit={handleSave} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-6 text-xs">
+          <div>
+            <h2 className="font-display text-base font-bold text-slate-900 dark:text-white mb-1 flex items-center gap-2">
+              <Palette className="h-5 w-5 text-teal-600" />
+              PDF & Print Themes
+            </h2>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Customize how your certificates, fee vouchers, ID cards, and reports look. Changes apply to all future PDFs.
+            </p>
+          </div>
+
+          {/* Color Presets */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="font-semibold text-slate-900 dark:text-white">Quick Theme Presets</p>
+                <p className="text-[10px] text-slate-500">One-click professional color schemes</p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {PDF_PRESETS.map((preset) => (
+                <button
+                  key={preset.name}
+                  type="button"
+                  onClick={() => applyPreset(preset)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 p-2 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  <div className="flex items-center gap-1 mb-1.5">
+                    <div className="w-4 h-4 rounded-full border border-slate-300" style={{ backgroundColor: preset.primary }} />
+                    <div className="w-4 h-4 rounded-full border border-slate-300" style={{ backgroundColor: preset.secondary }} />
+                  </div>
+                  <p className="text-[10px] font-medium text-slate-700 dark:text-slate-300 truncate">{preset.name}</p>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Brand Colors */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+            <p className="font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Palette className="h-4 w-4" />
+              Brand Colors
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block font-medium">Primary Color</label>
+                <p className="text-[10px] text-slate-500 mb-1">Used for headers, borders, and accents</p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={form.pdf_primary_color}
+                    onChange={(e) => updateForm('pdf_primary_color', e.target.value)}
+                    className="h-10 w-16 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"
+                  />
+                  <input
+                    type="text"
+                    value={form.pdf_primary_color}
+                    onChange={(e) => updateForm('pdf_primary_color', e.target.value)}
+                    className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-tabular"
+                    placeholder="#0f766e"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium">Secondary Color</label>
+                <p className="text-[10px] text-slate-500 mb-1">Used for text and subtle elements</p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={form.pdf_secondary_color}
+                    onChange={(e) => updateForm('pdf_secondary_color', e.target.value)}
+                    className="h-10 w-16 rounded border border-slate-300 dark:border-slate-700 cursor-pointer"
+                  />
+                  <input
+                    type="text"
+                    value={form.pdf_secondary_color}
+                    onChange={(e) => updateForm('pdf_secondary_color', e.target.value)}
+                    className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-tabular"
+                    placeholder="#0f172a"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Layout Options */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+            <p className="font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Settings2 className="h-4 w-4" />
+              Layout & Style
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block font-medium">Header Style</label>
+                <div className="mt-1 space-y-1">
+                  {HEADER_STYLES.map((style) => {
+                    const Icon = style.icon;
+                    const active = form.pdf_header_style === style.value;
+                    return (
+                      <button
+                        key={style.value}
+                        type="button"
+                        onClick={() => updateForm('pdf_header_style', style.value)}
+                        className={`w-full flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
+                          active
+                            ? 'border-teal-500 bg-teal-50 dark:bg-teal-950/30 text-teal-700 dark:text-teal-300'
+                            : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        {style.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium">Logo Position</label>
+                <div className="mt-1 space-y-1">
+                  {LOGO_POSITIONS.map((pos) => {
+                    const active = form.pdf_logo_position === pos.value;
+                    return (
+                      <button
+                        key={pos.value}
+                        type="button"
+                        onClick={() => updateForm('pdf_logo_position', pos.value)}
+                        className={`w-full rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
+                          active
+                            ? 'border-teal-500 bg-teal-50 dark:bg-teal-950/30 text-teal-700 dark:text-teal-300'
+                            : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {pos.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium">Font Family</label>
+                <select
+                  value={form.pdf_font_family}
+                  onChange={(e) => updateForm('pdf_font_family', e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                >
+                  {FONT_FAMILIES.map((f) => (
+                    <option key={f.value} value={f.value}>{f.label}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Content Toggles */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+            <p className="font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Settings2 className="h-4 w-4" />
+              Content & Features
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {[
+                { key: 'pdf_show_qr' as const, label: 'Show QR Code', desc: 'Verification QR on certificates', icon: QrCode },
+                { key: 'pdf_show_watermark' as const, label: 'Show Watermark', desc: 'Background text on PDFs', icon: Eye },
+                { key: 'pdf_show_urdu' as const, label: 'Include Urdu Text', desc: 'Bilingual headers', icon: Globe },
+                { key: 'pdf_show_principal_signature' as const, label: 'Principal Signature', desc: 'Signature line on certificates', icon: FileText },
+                { key: 'pdf_show_school_seal' as const, label: 'School Seal / Stamp', desc: 'Official stamp placeholder', icon: Stamp },
+              ].map((toggle) => {
+                const Icon = toggle.icon;
+                const enabled = form[toggle.key] as boolean;
+                return (
+                  <label key={toggle.key} className={`flex items-start gap-3 rounded-lg border p-3 cursor-pointer transition-colors ${enabled ? 'border-teal-500 bg-teal-50 dark:bg-teal-950/30' : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950'}`}>
+                    <input
+                      type="checkbox"
+                      checked={enabled}
+                      onChange={(e) => updateForm(toggle.key, e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-teal-600"
+                    />
+                    <div className="flex-1">
+                      <div className="flex items-center gap-2">
+                        <Icon className="h-4 w-4 text-slate-600 dark:text-slate-400" />
+                        <span className="font-semibold text-slate-900 dark:text-white">{toggle.label}</span>
+                      </div>
+                      <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">{toggle.desc}</p>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+
+            {form.pdf_show_watermark && (
+              <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <label className="block font-medium">Watermark Text</label>
+                <input
+                  value={form.pdf_watermark_text}
+                  onChange={(e) => updateForm('pdf_watermark_text', e.target.value)}
+                  placeholder="e.g., ORIGINAL, DRAFT, CONFIDENTIAL"
+                  className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Signatures & Stamps Upload */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+            <p className="font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Stamp className="h-4 w-4" />
+              Signatures & Official Stamps
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {/* Principal Signature */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+                <p className="font-medium text-slate-700 dark:text-slate-300">Principal Signature</p>
+                {principalSigPreview ? (
+                  <img
+                    src={principalSigPreview}
+                    alt="Principal Signature"
+                    className="h-20 w-full object-contain rounded border border-slate-200 dark:border-slate-700 bg-white"
+                  />
+                ) : (
+                  <div className="h-20 w-full rounded border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 flex items-center justify-center text-slate-400">
+                    <FileText className="h-6 w-6" />
+                  </div>
+                )}
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 px-3 py-1.5 text-xs font-semibold text-white">
+                  <Upload className="h-3 w-3" />
+                  {principalSigPreview ? 'Change Signature' : 'Upload Signature'}
+                  <input type="file" accept="image/png,image/jpeg" onChange={handleSignatureUpload} className="hidden" />
+                </label>
+                <p className="text-[10px] text-slate-500">PNG/JPG, max 2 MB. Transparent background recommended.</p>
+              </div>
+
+              {/* School Seal */}
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+                <p className="font-medium text-slate-700 dark:text-slate-300">School Seal / Stamp</p>
+                {schoolSealPreview ? (
+                  <img
+                    src={schoolSealPreview}
+                    alt="School Seal"
+                    className="h-20 w-full object-contain rounded border border-slate-200 dark:border-slate-700 bg-white"
+                  />
+                ) : (
+                  <div className="h-20 w-full rounded border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 flex items-center justify-center text-slate-400">
+                    <Stamp className="h-6 w-6" />
+                  </div>
+                )}
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 px-3 py-1.5 text-xs font-semibold text-white">
+                  <Upload className="h-3 w-3" />
+                  {schoolSealPreview ? 'Change Seal' : 'Upload Seal'}
+                  <input type="file" accept="image/png,image/jpeg" onChange={handleSealUpload} className="hidden" />
+                </label>
+                <p className="text-[10px] text-slate-500">PNG/JPG, max 2 MB. Circular stamp works best.</p>
+              </div>
+            </div>
+          </div>
+
+          {/* Custom Footer & Verification */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
+            <p className="font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <FileText className="h-4 w-4" />
+              Custom Text & Verification
+            </p>
+            <div>
+              <label className="block font-medium">Footer Note (appears on every PDF)</label>
+              <textarea
+                rows={2}
+                value={form.pdf_footer_text}
+                onChange={(e) => updateForm('pdf_footer_text', e.target.value)}
+                placeholder="e.g., This is a computer-generated document. Verify at: https://school.com/verify"
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              />
+              <p className="mt-1 text-[10px] text-slate-500">Use variables: {'{{school_name}}'}, {'{{date}}'}, {'{{serial}}'}</p>
+            </div>
+            <div>
+              <label className="block font-medium">Verification URL (optional)</label>
+              <input
+                type="url"
+                value={form.pdf_verification_url}
+                onChange={(e) => updateForm('pdf_verification_url', e.target.value)}
+                placeholder="https://yourschool.com/verify"
+                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              />
+              <p className="mt-1 text-[10px] text-slate-500">QR code will link to this URL for certificate verification</p>
+            </div>
+          </div>
+
+          {/* Preview Note */}
+          <div className="rounded-xl border border-teal-200 dark:border-teal-900 bg-teal-50/60 dark:bg-teal-950/20 p-4 flex items-start gap-3">
+            <Printer className="h-5 w-5 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold text-teal-900 dark:text-teal-200 text-xs">Preview Your Theme</p>
+              <p className="text-[11px] text-teal-800 dark:text-teal-300 mt-0.5">
+                After saving, generate any certificate or fee voucher to see your new theme in action. Changes apply to all future PDFs immediately.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex justify-end pt-2">
+            <button type="submit" disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-teal-700 hover:bg-teal-800 px-5 py-2 text-sm font-semibold text-white disabled:opacity-60">
+              {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+              <Save className="h-4 w-4" />
+              Save PDF Theme Settings
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════
+          TAB 5: SECURITY (Password)
           ═══════════════════════════════════════════════════════════════ */}
       {activeTab === 'security' && (
         <form onSubmit={handlePasswordChange} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5 text-xs">
@@ -781,7 +1233,7 @@ export default function SchoolSettingsPage() {
       )}
 
       {/* ═══════════════════════════════════════════════════════════════
-          TAB 5: DANGER ZONE
+          TAB 6: DANGER ZONE
           ═══════════════════════════════════════════════════════════════ */}
       {activeTab === 'danger' && (
         <div className="rounded-2xl border border-red-200 dark:border-red-900 bg-white dark:bg-slate-900 p-6 space-y-6 text-xs">

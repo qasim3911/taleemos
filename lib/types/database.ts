@@ -23,6 +23,11 @@ export type AppAccountStatus =
 
 export type BillingPeriod = 'Monthly' | 'Quarterly' | '6 Months' | 'Yearly' | 'monthly' | 'yearly';
 
+// PDF Theme strict types
+export type PdfHeaderStyle = 'simple' | 'bordered' | 'background';
+export type PdfLogoPosition = 'left' | 'center' | 'right';
+export type PdfFontFamily = 'helvetica' | 'times' | 'courier' | 'dejavu';
+
 export interface SchoolRecord {
   id: string;
   owner_user_id: string;
@@ -54,7 +59,7 @@ export interface SchoolRecord {
   board_type: string;
   tracking_number: string;
   status_reason: string | null;
-  // --- SETTINGS PAGE KE NAYE FIELDS ---
+  // --- SETTINGS PAGE FIELDS ---
   school_code?: string | null;
   website?: string | null;
   facebook?: string | null;
@@ -74,6 +79,23 @@ export interface SchoolRecord {
   pass_percentage?: number | null;
   late_threshold_minutes?: number | null;
   invoice_prefix?: string | null;
+  // --- PDF THEME SETTINGS ---
+  pdf_primary_color?: string | null;
+  pdf_secondary_color?: string | null;
+  pdf_header_style?: PdfHeaderStyle | null;
+  pdf_logo_position?: PdfLogoPosition | null;
+  pdf_font_family?: PdfFontFamily | null;
+  pdf_show_qr?: boolean | null;
+  pdf_show_watermark?: boolean | null;
+  pdf_watermark_text?: string | null;
+  pdf_show_urdu?: boolean | null;
+  pdf_show_principal_signature?: boolean | null;
+  pdf_show_school_seal?: boolean | null;
+  pdf_footer_text?: string | null;
+  pdf_verification_url?: string | null;
+  // --- SIGNATURE & SEAL UPLOADS ---
+  principal_signature_url?: string | null;
+  school_seal_url?: string | null;
 }
 
 export interface SubscriptionPlanRecord {
@@ -140,7 +162,6 @@ export interface SchoolEntitlements {
   disabledFeatures: string[];
   isRestricted: boolean;
   restrictionReason: string | null;
-  // --- SETTINGS KE LIYE ---
   isOwner?: boolean;
 }
 
@@ -152,6 +173,5 @@ export interface SchoolContextData {
   member: SchoolMemberRecord;
   subscription: SchoolSubscriptionRecord | null;
   entitlements: SchoolEntitlements;
-  // --- SETTINGS KE LIYE ---
   refreshSchool?: () => Promise<void>;
 }
