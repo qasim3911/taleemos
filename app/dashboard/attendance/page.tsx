@@ -1099,9 +1099,28 @@ export default function AttendancePage() {
       // Ignore audio context restrictions
     }
   };
+  // FIX: QR me poora link aaye to us me se sirf token nikaalo
+const extractToken = (scanned: string) => {
+  let value = String(scanned || '').trim();
+  if (!value) return '';
+  if (value.includes('http')) {
+    if (value.includes('token=')) {
+      value = value.split('token=')[1].split('&')[0].split('#')[0];
+    } else {
+      const parts = value.split('/').filter(Boolean);
+      value = parts[parts.length - 1] || '';
+      value = value.split('?')[0].split('#')[0];
+    }
+  }
+  if (value.includes(':')) {
+    value = value.split(':').pop() || value;
+  }
+  return decodeURIComponent(value.trim());
+};
+
 
   const handleQrGate = async (token: string) => {
-    const clean = String(token || '').trim();
+    const clean = extractToken(token);
     if (!clean) {
       toast({ title: 'Empty code', description: 'Please scan or enter a valid admission number / QR token.', variant: 'error' });
       return;
