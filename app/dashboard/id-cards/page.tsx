@@ -206,6 +206,7 @@ export default function IDCardsPage() {
 
   /* ══════════════════════════════════════════════════════════════════
      STUDENT PAYLOAD MAPPER — FIX #2: saare fields pass karein
+     ✅ UPDATED: QR me ab student_id jayega, lamba qr_token nahi — QR halka + fast scan
      ══════════════════════════════════════════════════════════════════ */
   const mapStudentPayload = (card: StudentCard) => ({
     name_en: card.name_en,
@@ -221,7 +222,7 @@ export default function IDCardsPage() {
     b_form: card.b_form_number,                         // ✅ DB: b_form_number
     gender: card.gender,                                // ✅ pass ho raha hai ab
     emergency_contact: card.emergency_contact || card.parent_mobile || school.phone,
-    qr_token: card.qr_token || card.student_id || card.admission_number,
+    qr_token: card.student_id || card.admission_number || card.qr_token,
     photo_url: card.photo_url,
     session: (school as any).current_session ?? undefined,
     valid_until: getValidUntil(),
@@ -234,7 +235,7 @@ export default function IDCardsPage() {
     cnic: card.cnic,
     phone: card.phone,
     email: card.email,
-    qr_token: card.qr_token || card.employee_code,
+    qr_token: card.employee_code || card.qr_token,
     photo_url: card.photo_url,
   });
 
