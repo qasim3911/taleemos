@@ -447,6 +447,10 @@ export default function ReportsAnalyticsPage() {
   }, [school.id]);
 
   /* ── Load report data ── */
+  // ✅ FIX: Pehle server pe dateColumn / created_at se filter + order kar raha tha.
+  // Agar wo column table me hai hi nahi (exam_date, issue_date, created_at) to poori query fail ho jati thi.
+  // Ab server se sirf school_id se data laate hain, date/status/class ka filter browser me lagate hain.
+  // Is se koi bhi column missing ho to bhi page khulega, error nahi aayega.
   const loadReport = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -467,42 +471,33 @@ export default function ReportsAnalyticsPage() {
       let lastError: string | null = null;
 
       for (const table of tablesToTry) {
-        let query = supabase.from(table).select('*').eq('school_id', school.id);
+        // ✅ FIX: Sirf school_id se filter - koi dateColumn / status / created_at ka order nahi.
+        // Kuch tables me school_id bhi nahi hota, to us case me baghair filter ke try karo.
+        let result: Row[] | null = null;
+        let err: { message: string } | null = null;
 
-        // Server-side date filter
-        if (dateFrom && config.dateColumn) {
-          query = query.gte(config.dateColumn, dateFrom);
-        }
-        if (dateTo && config.dateColumn) {
-          query = query.lte(config.dateColumn, dateTo);
-        }
-
-        // Server-side status filter
-        if (statusFilter && config.statusColumn) {
-          query = query.eq(config.statusColumn, statusFilter);
-        }
-
-        // Server-side class filter
-        if (classFilter && config.classColumn) {
-          query = query.eq(config.classColumn, classFilter);
-        }
-
-        // Order by date (newest first) or id
-        if (config.dateColumn) {
-          query = query.order(config.dateColumn, { ascending: false });
+        const attempt1 = await supabase.from(table).select('*').eq('school_id', school.id).limit(1000);
+        if (attempt1.error) {
+          // Agar school_id column hi nahi hai to dobara baghair school_id ke try karo
+          if (attempt1.error.message.includes('school_id') && attempt1.error.message.includes('does not exist')) {
+            const attempt2 = await supabase.from(table).select('*').limit(1000);
+            result = (attempt2.data as Row[] | null) ?? null;
+            err = attempt2.error;
+          } else {
+            err = attempt1.error;
+          }
         } else {
-          query = query.order('created_at', { ascending: false });
+          result = (attempt1.data as Row[] | null) ?? null;
         }
-
-        // Limit for performance
-        query = query.limit(1000);
-
-        const { data: result, error: err } = await query;
 
         if (err) {
           lastError = err.message;
           // Table missing? Try next
           if (err.message.includes('Could not find the table') || err.message.includes('PGRST205')) {
+            continue;
+          }
+          // Column missing wala error aaye to bhi next fallback try karo, poora fail mat karo
+          if (err.message.includes('does not exist') || err.message.includes('column')) {
             continue;
           }
           // Other error — break
@@ -513,12 +508,49 @@ export default function ReportsAnalyticsPage() {
           data = result as Row[];
           break;
         }
+        // Agar is table me 0 rows hain to bhi usko hi final mano, fallback pe mat jao
+        // taake khaali table pe bhi "Unable to load" na aaye
+        if (result) {
+          data = [];
+          break;
+        }
       }
 
-      if (data.length === 0 && lastError) {
-        setError(`Unable to load ${config.label}: ${lastError}`);
+      // ✅ FIX: Date / Status / Class ka filter ab browser me - yahan koi column missing ho to row skip nahi hogi, bas filter ignore hoga
+      let filtered = [...data];
+      if (dateFrom || dateTo) {
+        filtered = filtered.filter((row) => {
+          // Pehle config wala dateColumn try karo, phir common wale
+          const candidates = [config.dateColumn, 'created_at', 'issue_date', 'exam_date', 'admission_date', 'attendance_date', 'due_date', 'paid_at', 'joining_date', 'payroll_month'].filter(Boolean) as string[];
+          let d = '';
+          for (const c of candidates) {
+            const v = extractDate(row, c);
+            if (v) { d = v; break; }
+          }
+          if (!d) return true; // date hi nahi hai to row ko mat chhupao
+          if (dateFrom && d < dateFrom) return false;
+          if (dateTo && d > dateTo) return false;
+          return true;
+        });
+      }
+      if (statusFilter && config.statusColumn) {
+        filtered = filtered.filter((row) => String(row[config.statusColumn!] ?? '') === statusFilter);
+      }
+      if (classFilter && config.classColumn) {
+        filtered = filtered.filter((row) => String(row[config.classColumn!] ?? '') === classFilter);
+      }
+
+      if (filtered.length === 0 && data.length === 0 && lastError) {
+        // Sirf tabhi error dikhao jab data hi nahi aaya aur error bhi hai
+        // Warna khaali table ko normal khaali report samjho
+        const isRealError = lastError && !lastError.includes('Could not find the table') && !lastError.includes('PGRST205');
+        if (isRealError && tablesToTry.length === 1) {
+          setError(`Unable to load ${config.label}: ${lastError}`);
+        } else {
+          setRows([]);
+        }
       } else {
-        setRows(data);
+        setRows(filtered);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load report.');
