@@ -12,6 +12,31 @@ import {
 } from '@/lib/attendance/holidays';
 import { hasStudentsColumn } from '@/lib/students/identifiers';
 
+// ✅ FIX: QR me agar pura URL aaye to us me se sirf code nikal lo
+// Jese: https://taleemos.taleemos.workers.dev/attendance/scan?token=STD-ALA26-001ADB1&student_id=STD-ALA26-001ADB1
+// -> sirf STD-ALA26-001ADB1 milega
+const extractCodeFromScan = (raw: string) => {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  if (text.includes('http') || text.includes('token=') || text.includes('student_id=') || text.includes('employee_code=') || text.includes('teacher_id=')) {
+    try {
+      const url = new URL(text.startsWith('http') ? text : `https://x.com/${text}`);
+      return (
+        url.searchParams.get('token') ||
+        url.searchParams.get('student_id') ||
+        url.searchParams.get('employee_code') ||
+        url.searchParams.get('teacher_id') ||
+        text
+      );
+    } catch {
+      const m = text.match(/(?:token|student_id|employee_code|teacher_id)=([^&]+)/);
+      if (m) return decodeURIComponent(m[1]);
+      return text;
+    }
+  }
+  return text;
+};
+
 const AttendanceActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('student'),
@@ -151,7 +176,8 @@ export async function POST(request: Request) {
 
     // ===== TEACHER - FIX: token / employee_code se bhi dhoondo =====
     if (parsed.data.type === 'teacher') {
-      const lookup = parsed.data.token || parsed.data.employee_code || '';
+      const rawLookup = parsed.data.token || parsed.data.employee_code || '';
+      const lookup = extractCodeFromScan(rawLookup);
       let teacherQuery = db.from('teachers').select('id, employee_code, full_name, qr_token').eq('school_id', context.school.id);
       if (parsed.data.teacherId) teacherQuery = teacherQuery.eq('id', parsed.data.teacherId);
       else if (lookup) teacherQuery = teacherQuery.or(`employee_code.eq.${lookup},qr_token.eq.${lookup}`);
@@ -160,20 +186,14 @@ export async function POST(request: Request) {
       const { data: teacher, error: tErr } = await teacherQuery.limit(1).maybeSingle();
       if (tErr || !teacher) return NextResponse.json({ error: 'Teacher record not found in your school.' }, { status: 404 });
 
-      const { data: existingT } = await db.from('teacher_attendance').select('id, check_in_at, check_out_at, status').eq('school_id', context.school.id).eq('teacher_id', teacher.id).eq('attendance_date', parsed.data.date).maybeSingle();
+      // ✅ FIX: teacher_attendance me sirf id, status hai - check_in_at / source nahi hai, is liye wo select mat karo
+      const { data: existingT } = await db.from('teacher_attendance').select('id, status').eq('school_id', context.school.id).eq('teacher_id', teacher.id).eq('attendance_date', parsed.data.date).maybeSingle();
       if (parsed.data.source === 'qr_gate' && existingT) {
-        if (parsed.data.qrMode === 'IN' && existingT.check_in_at) return NextResponse.json({ error: `Duplicate Scan Prevented: ${teacher.full_name} has already checked IN today.`, isDuplicate: true, teacherName: teacher.full_name }, { status: 409 });
-        if (parsed.data.qrMode === 'OUT' && existingT.check_out_at) return NextResponse.json({ error: `Duplicate Scan Prevented: ${teacher.full_name} has already checked OUT today.`, isDuplicate: true, teacherName: teacher.full_name }, { status: 409 });
+        return NextResponse.json({ error: `Duplicate Scan Prevented: ${teacher.full_name} has already been marked today as ${existingT.status}.`, isDuplicate: true, teacherName: teacher.full_name }, { status: 409 });
       }
-      const nowIso = new Date().toISOString();
-      let tCheckIn = existingT?.check_in_at ?? null;
-      let tCheckOut = existingT?.check_out_at ?? null;
-      if (parsed.data.source === 'qr_gate') {
-        if (parsed.data.qrMode === 'OUT') { tCheckOut = nowIso; if (!tCheckIn) tCheckIn = nowIso; }
-        else tCheckIn = nowIso;
-      } else if ((parsed.data.status === 'Present' || parsed.data.status === 'Late') && !tCheckIn) tCheckIn = nowIso;
 
-      const { data: savedTeacher, error } = await db.from('teacher_attendance').upsert({ school_id: context.school.id, teacher_id: teacher.id, attendance_date: parsed.data.date, status: parsed.data.status, source: parsed.data.source, check_in_at: tCheckIn, check_out_at: tCheckOut, marked_by: context.userId }, { onConflict: 'school_id,teacher_id,attendance_date' }).select('*').single();
+      // ✅ FIX: teacher_attendance me source / check_in_at / check_out_at column nahi hai, is liye sirf ye 5 fields bhejo
+      const { data: savedTeacher, error } = await db.from('teacher_attendance').upsert({ school_id: context.school.id, teacher_id: teacher.id, attendance_date: parsed.data.date, status: parsed.data.status, marked_by: context.userId }, { onConflict: 'school_id,teacher_id,attendance_date' }).select('*').single();
       if (error) return NextResponse.json({ error: error.message }, { status: 400 });
       try {
         await syncMonthlySalarySlipsForSchool({ db, schoolId: context.school.id, payrollMonth: parsed.data.date.slice(0, 7), teacherIds: [teacher.id], forceRecalculateUnpaid: true });
@@ -181,12 +201,13 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: true, salarySynced: true, teacherName: teacher.full_name, attendance: savedTeacher });
     }
 
-    // ===== STUDENT (pehle jaisa) =====
+    // ===== STUDENT (pehle jaisa, sirf URL se code nikalne wala fix add kiya) =====
     const supportsStudentId = await hasStudentsColumn(db, 'student_id');
     const postStudentCols = (supportsStudentId ? 'id, admission_number, name_en, class_id, section_id, student_id, qr_token, user_id, app_access_enabled, app_blocked, student_email' : 'id, admission_number, name_en, class_id, section_id, qr_token, user_id, app_access_enabled, app_blocked, student_email') as '*';
     let studentQuery = db.from('students').select(postStudentCols).eq('school_id', context.school.id);
+    const cleanStudentToken = parsed.data.token ? extractCodeFromScan(parsed.data.token) : undefined;
     if (parsed.data.studentId) studentQuery = studentQuery.eq('id', parsed.data.studentId);
-    else if (parsed.data.token) studentQuery = studentQuery.or(supportsStudentId ? `student_id.eq.${parsed.data.token},qr_token.eq.${parsed.data.token},admission_number.eq.${parsed.data.token}` : `qr_token.eq.${parsed.data.token},admission_number.eq.${parsed.data.token}`);
+    else if (cleanStudentToken) studentQuery = studentQuery.or(supportsStudentId ? `student_id.eq.${cleanStudentToken},qr_token.eq.${cleanStudentToken},admission_number.eq.${cleanStudentToken}` : `qr_token.eq.${cleanStudentToken},admission_number.eq.${cleanStudentToken}`);
     else return NextResponse.json({ error: 'Student ID is required.' }, { status: 400 });
     const { data: student, error: stuErr } = await studentQuery.limit(1).maybeSingle();
     if (stuErr || !student) return NextResponse.json({ error: stuErr?.message || 'Student record not found in your school.' }, { status: 404 });
