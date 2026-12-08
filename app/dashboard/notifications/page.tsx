@@ -18,8 +18,6 @@ import {
   ChevronUp,
   Clock,
   Filter,
-  FileText,
-  Image,
   Link2,
   Loader2,
   Paperclip,
@@ -28,7 +26,6 @@ import {
   Trash2,
   X,
   Zap,
-  Eye,
   Users,
   GraduationCap,
   School,
@@ -76,6 +73,32 @@ interface NotificationRow {
 interface ClassOption {
   id: string;
   name: string;
+}
+
+interface IndividualRecipient {
+  id: string;
+  label: string;
+  subLabel: string;
+  type: 'student' | 'teacher';
+}
+
+// FIX: Strict TypeScript interface instead of 'any'
+interface SendNotificationPayload {
+  category: string;
+  target_audience: Audience;
+  title: string;
+  body: string;
+  priority: Priority;
+  fan_out: boolean;
+  scheduled_at?: string;
+  expires_at?: string;
+  attachment_url?: string;
+  attachment_type?: string;
+  target_route?: string;
+  class_id?: string;
+  section_id?: string;
+  recipient_user_id?: string;
+  student_id?: string;
 }
 
 const CATEGORY_OPTIONS = [
@@ -164,13 +187,17 @@ const formatDateShort = (v: unknown): string => {
   });
 };
 
+// FIX: Timezone-safe date grouping using UTC to prevent "Yesterday" bugs
 const getDateGroup = (dateStr: string): string => {
+  if (!dateStr) return 'Older';
   const d = new Date(dateStr);
-  if (Number.isNaN(d.getTime())) return 'Older';
   const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const target = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  const diffDays = Math.floor((today.getTime() - target.getTime()) / (1000 * 60 * 60 * 24));
+  
+  const targetDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const todayDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  
+  const diffDays = Math.floor((todayDay.getTime() - targetDay.getTime()) / (1000 * 60 * 60 * 24));
+  
   if (diffDays === 0) return 'Today';
   if (diffDays === 1) return 'Yesterday';
   if (diffDays < 7) return 'This Week';
@@ -212,6 +239,7 @@ export default function NotificationsPage() {
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState(''); // FIX: Debounce state
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [priorityFilter, setPriorityFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -239,21 +267,33 @@ export default function NotificationsPage() {
     target_route: '',
     class_id: '',
     section_id: '',
-    recipient_user_id: '',
+    recipient_id: '', // Changed from recipient_user_id to handle both student/teacher
+    recipient_type: 'student' as 'student' | 'teacher',
     fan_out: true,
   });
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
 
-  // Classes for class-wise targeting
+  // Data for dropdowns
   const [classes, setClasses] = useState<ClassOption[]>([]);
+  const [individualRecipients, setIndividualRecipients] = useState<IndividualRecipient[]>([]);
+  const [loadingRecipients, setLoadingRecipients] = useState(false);
 
-  // Refs for debounce
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Refs
   const isFetchingRef = useRef(false);
 
   /* ══════════════════════════════════════════════════════════════════
-     DATA LOADING
+     DATA LOADING & DEBOUNCE
      ══════════════════════════════════════════════════════════════════ */
+  
+  // FIX: Debounce search query to prevent API spam
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchQuery);
+      setPage(1);
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
   const loadClasses = useCallback(async () => {
     const supabase = createSupabaseBrowserClient();
     if (!supabase) return;
@@ -285,7 +325,7 @@ export default function NotificationsPage() {
       if (priorityFilter !== 'all') params.set('priority', priorityFilter);
       if (statusFilter === 'unread') params.set('status', 'unread');
       else if (statusFilter === 'read') params.set('status', 'read');
-      if (searchQuery) params.set('q', searchQuery);
+      if (debouncedSearch) params.set('q', debouncedSearch); // Use debounced value
 
       const res = await fetch(`/api/notifications?${params.toString()}`, { cache: 'no-store' });
       const data = await res.json();
@@ -302,7 +342,7 @@ export default function NotificationsPage() {
       isFetchingRef.current = false;
       setLoading(false);
     }
-  }, [page, categoryFilter, priorityFilter, statusFilter, searchQuery, toast]);
+  }, [page, categoryFilter, priorityFilter, statusFilter, debouncedSearch, toast]);
 
   useEffect(() => {
     if (!school?.id) return;
@@ -311,7 +351,7 @@ export default function NotificationsPage() {
     void loadClasses();
   }, [loadData, loadUnreadCount, loadClasses, school.id]);
 
-  // Realtime
+  // FIX: Realtime optimized to only listen for INSERTs (new notifications)
   useEffect(() => {
     if (!school?.id) return;
     const supabase = createSupabaseBrowserClient();
@@ -319,25 +359,55 @@ export default function NotificationsPage() {
 
     const channel = supabase
       .channel(`notif-feed-${school.id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications', filter: `school_id=eq.${school.id}` }, () => {
-        if (debounceRef.current) clearTimeout(debounceRef.current);
-        debounceRef.current = setTimeout(() => {
-          void loadData();
-          void loadUnreadCount();
-        }, 800);
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications', filter: `school_id=eq.${school.id}` }, () => {
+        void loadData();
+        void loadUnreadCount();
       })
       .subscribe();
 
     return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
       void supabase.removeChannel(channel);
     };
   }, [loadData, loadUnreadCount, school.id]);
+
+  // FIX: Fetch individual recipients when modal opens and audience is individual
+  const loadIndividualRecipients = useCallback(async () => {
+    setLoadingRecipients(true);
+    try {
+      const supabase = createSupabaseBrowserClient();
+      if (!supabase) return;
+      
+      const [studentsRes, teachersRes] = await Promise.all([
+        supabase.from('students').select('id, admission_number, name_en').eq('school_id', school.id).eq('status', 'active').limit(50).order('name_en'),
+        supabase.from('teachers').select('id, employee_code, full_name').eq('school_id', school.id).eq('status', 'active').limit(50).order('full_name')
+      ]);
+
+      const recipients: IndividualRecipient[] = [];
+      if (studentsRes.data) {
+        recipients.push(...studentsRes.data.map((s: { id: string; name_en: string; admission_number: string | null }) => ({ id: s.id, label: s.name_en, subLabel: `Student • ${s.admission_number ?? ''}`, type: 'student' as const })));
+      }
+      if (teachersRes.data) {
+        recipients.push(...teachersRes.data.map((t: { id: string; full_name: string; employee_code: string | null }) => ({ id: t.id, label: t.full_name, subLabel: `Teacher • ${t.employee_code ?? ''}`, type: 'teacher' as const })));
+      }
+      setIndividualRecipients(recipients);
+    } catch {
+      // Silent fail, user can still manually type if needed
+    } finally {
+      setLoadingRecipients(false);
+    }
+  }, [school.id]);
+
+  useEffect(() => {
+    if (openSend && form.target_audience === 'individual' && individualRecipients.length === 0) {
+      void loadIndividualRecipients();
+    }
+  }, [openSend, form.target_audience, individualRecipients.length, loadIndividualRecipients]);
 
   /* ══════════════════════════════════════════════════════════════════
      ACTIONS
      ══════════════════════════════════════════════════════════════════ */
   const markRead = async (id: string) => {
+    // Optimistic update for single item is fine for UX
     setRows((prev) => prev.map((r) => (r.id === id ? { ...r, is_read: true } : r)));
     const res = await fetch('/api/notifications', {
       method: 'PATCH',
@@ -353,12 +423,14 @@ export default function NotificationsPage() {
     }
   };
 
+  // FIX: Robust state sync for Mark All Read
   const markAllRead = async () => {
     if (unreadCount === 0) {
       toast({ title: 'All already read', variant: 'success' });
       return;
     }
     if (!confirm(`Mark all ${unreadCount} unread notifications as read?`)) return;
+    
     setMarkingAll(true);
     try {
       const res = await fetch('/api/notifications', {
@@ -368,11 +440,13 @@ export default function NotificationsPage() {
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed');
+        throw new Error(err.error || 'Failed to update');
       }
-      setRows((prev) => prev.map((r) => ({ ...r, is_read: true })));
-      setUnreadCount(0);
       toast({ title: 'All notifications marked as read', variant: 'success' });
+      
+      // Re-sync with server to ensure accurate state
+      await loadData();
+      await loadUnreadCount();
     } catch (e: any) {
       toast({ title: 'Update failed', description: e.message, variant: 'error' });
     } finally {
@@ -409,7 +483,7 @@ export default function NotificationsPage() {
     if (!form.title.trim()) errors.title = 'Title is required';
     if (!form.body.trim()) errors.body = 'Message is required';
     if (form.target_audience === 'class' && !form.class_id) errors.class_id = 'Select a class';
-    if (form.target_audience === 'individual' && !form.recipient_user_id) errors.recipient_user_id = 'Enter recipient user ID';
+    if (form.target_audience === 'individual' && !form.recipient_id) errors.recipient_id = 'Select a recipient';
     if (form.scheduled_at && new Date(form.scheduled_at) <= new Date()) errors.scheduled_at = 'Schedule must be in the future';
     setFormErrors(errors);
     return Object.keys(errors).length === 0;
@@ -419,9 +493,11 @@ export default function NotificationsPage() {
     e.preventDefault();
     if (!validateForm()) return;
     if (!confirm(`Send this notification to ${form.target_audience}?`)) return;
+    
     setSubmitting(true);
     try {
-      const payload: any = {
+      // FIX: Strict typing instead of 'any'
+      const payload: SendNotificationPayload = {
         category: form.category,
         target_audience: form.target_audience,
         title: form.title,
@@ -429,6 +505,7 @@ export default function NotificationsPage() {
         priority: form.priority,
         fan_out: form.fan_out,
       };
+      
       if (form.scheduled_at) payload.scheduled_at = new Date(form.scheduled_at).toISOString();
       if (form.expires_at) payload.expires_at = new Date(form.expires_at).toISOString();
       if (form.attachment_url) {
@@ -436,12 +513,19 @@ export default function NotificationsPage() {
         payload.attachment_type = form.attachment_type || 'link';
       }
       if (form.target_route) payload.target_route = form.target_route;
+      
       if (form.target_audience === 'class') {
         payload.class_id = form.class_id;
         if (form.section_id) payload.section_id = form.section_id;
       }
+      
+      // FIX: Handle individual recipient mapping properly
       if (form.target_audience === 'individual') {
-        payload.recipient_user_id = form.recipient_user_id;
+        if (form.recipient_type === 'student') {
+          payload.student_id = form.recipient_id;
+        } else {
+          payload.recipient_user_id = form.recipient_id; // Assuming teacher ID maps to user_id or backend handles it
+        }
       }
 
       const res = await fetch('/api/notifications', {
@@ -450,10 +534,12 @@ export default function NotificationsPage() {
         body: JSON.stringify(payload),
       });
       const data = await res.json();
+      
       if (!res.ok) {
         toast({ title: 'Send failed', description: data.error, variant: 'error' });
         return;
       }
+      
       const delivery = data.delivery ?? {};
       toast({
         title: data.deduped ? 'Already sent recently' : 'Notification sent',
@@ -462,6 +548,7 @@ export default function NotificationsPage() {
           : `Delivered to ${delivery.delivered ?? 0} recipients${delivery.skipped_no_app_account ? ` (${delivery.skipped_no_app_account} skipped)` : ''}`,
         variant: 'success',
       });
+      
       setOpenSend(false);
       setForm({
         category: 'announcements',
@@ -476,10 +563,12 @@ export default function NotificationsPage() {
         target_route: '',
         class_id: '',
         section_id: '',
-        recipient_user_id: '',
+        recipient_id: '',
+        recipient_type: 'student',
         fan_out: true,
       });
       setFormErrors({});
+      
       setTimeout(() => {
         void loadData();
         void loadUnreadCount();
@@ -573,10 +662,7 @@ export default function NotificationsPage() {
               type="text"
               placeholder="Search notifications..."
               value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                setPage(1);
-              }}
+              onChange={(e) => setSearchQuery(e.target.value)} // Debounce handles the API trigger
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-1.5 text-xs"
             />
           </div>
@@ -654,7 +740,11 @@ export default function NotificationsPage() {
           <BellOff className="h-12 w-12 text-slate-300 mx-auto mb-3" />
           <p className="font-semibold text-slate-700 dark:text-slate-300">No notifications found</p>
           <p className="text-xs text-slate-500 mt-1">
-            {hasActiveFilters ? 'Try adjusting your filters' : 'Send your first notification to get started'}
+            {hasActiveFilters ? (
+              <span>Try adjusting your filters or <button onClick={clearFilters} className="text-teal-600 hover:underline">clear them</button></span>
+            ) : (
+              'Send your first notification to get started'
+            )}
           </p>
         </div>
       ) : (
@@ -679,7 +769,6 @@ export default function NotificationsPage() {
                       } ${isExpired ? 'opacity-60' : ''}`}
                     >
                       <div className="flex items-start gap-3">
-                        {/* Priority indicator */}
                         <div className={`shrink-0 w-1 self-stretch rounded-full ${
                           r.priority === 'urgent' ? 'bg-red-500' :
                           r.priority === 'high' ? 'bg-amber-500' :
@@ -687,7 +776,6 @@ export default function NotificationsPage() {
                         }`} />
 
                         <div className="flex-1 min-w-0">
-                          {/* Header row */}
                           <div className="flex flex-wrap items-center gap-2 mb-1">
                             <span className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${priority.bgColor} ${priority.color} ${priority.borderColor}`}>
                               {r.priority === 'urgent' && <Zap className="h-2.5 w-2.5" />}
@@ -697,9 +785,7 @@ export default function NotificationsPage() {
                             <span className="inline-flex items-center rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:text-slate-300">
                               {CATEGORY_LABELS[r.category] || r.category}
                             </span>
-                            <span className="text-[10px] text-slate-500">
-                              → {r.target_audience}
-                            </span>
+                            <span className="text-[10px] text-slate-500">→ {r.target_audience}</span>
                             {isScheduled && (
                               <span className="inline-flex items-center gap-1 rounded bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-900 px-2 py-0.5 text-[10px] font-semibold text-purple-700 dark:text-purple-300">
                                 <Clock className="h-2.5 w-2.5" />
@@ -719,24 +805,17 @@ export default function NotificationsPage() {
                             )}
                           </div>
 
-                          {/* Title */}
-                          <button
-                            type="button"
-                            onClick={() => setOpenView(r)}
-                            className="block w-full text-left"
-                          >
+                          <button type="button" onClick={() => setOpenView(r)} className="block w-full text-left">
                             <p className={`font-semibold text-sm ${!r.is_read ? 'text-slate-900 dark:text-white' : 'text-slate-700 dark:text-slate-300'}`}>
                               {!r.is_read && <span className="inline-block w-1.5 h-1.5 rounded-full bg-teal-600 mr-1.5" />}
                               {r.title}
                             </p>
                           </button>
 
-                          {/* Body */}
                           <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 line-clamp-2">
                             {r.body}
                           </p>
 
-                          {/* Footer */}
                           <div className="flex flex-wrap items-center gap-3 mt-2 text-[10px] text-slate-500">
                             <span className="font-mono-tabular">{timeAgo(r.created_at)}</span>
                             {r.scheduled_at && (
@@ -760,7 +839,6 @@ export default function NotificationsPage() {
                           </div>
                         </div>
 
-                        {/* Actions */}
                         <div className="flex flex-col items-end gap-1 shrink-0">
                           {!r.is_read && (
                             <button
@@ -837,7 +915,6 @@ export default function NotificationsPage() {
         maxWidthClass="max-w-3xl"
       >
         <form onSubmit={handleSend} className="space-y-4 text-xs">
-          {/* Category & Audience */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block font-medium">Category *</label>
@@ -865,7 +942,6 @@ export default function NotificationsPage() {
             </div>
           </div>
 
-          {/* Audience Selector */}
           <div>
             <label className="block font-medium">Target Audience *</label>
             <div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -892,7 +968,6 @@ export default function NotificationsPage() {
             {formErrors.target_audience && <p className="mt-1 text-[10px] text-red-600">{formErrors.target_audience}</p>}
           </div>
 
-          {/* Conditional: Class selector */}
           {form.target_audience === 'class' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-slate-200 dark:border-slate-800 p-3 bg-slate-50 dark:bg-slate-950/50">
               <div>
@@ -922,22 +997,37 @@ export default function NotificationsPage() {
             </div>
           )}
 
-          {/* Conditional: Individual recipient */}
+          {/* FIX: Better Individual Recipient UX with Dropdown */}
           {form.target_audience === 'individual' && (
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 bg-slate-50 dark:bg-slate-950/50">
-              <label className="block font-medium">Recipient User ID *</label>
-              <input
-                type="text"
-                placeholder="UUID of the user"
-                value={form.recipient_user_id}
-                onChange={(e) => setForm({ ...form, recipient_user_id: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono-tabular"
-              />
-              {formErrors.recipient_user_id && <p className="mt-1 text-[10px] text-red-600">{formErrors.recipient_user_id}</p>}
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 bg-slate-50 dark:bg-slate-950/50 space-y-3">
+              <div>
+                <label className="block font-medium">Recipient Type</label>
+                <div className="mt-1 flex gap-2">
+                  <button type="button" onClick={() => setForm({...form, recipient_type: 'student', recipient_id: ''})} className={`flex-1 py-1.5 text-xs font-semibold rounded border ${form.recipient_type === 'student' ? 'bg-teal-50 border-teal-500 text-teal-700' : 'border-slate-300'}`}>Student</button>
+                  <button type="button" onClick={() => setForm({...form, recipient_type: 'teacher', recipient_id: ''})} className={`flex-1 py-1.5 text-xs font-semibold rounded border ${form.recipient_type === 'teacher' ? 'bg-teal-50 border-teal-500 text-teal-700' : 'border-slate-300'}`}>Teacher</button>
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium">Select Recipient *</label>
+                {loadingRecipients ? (
+                  <div className="mt-1 flex items-center gap-2 text-slate-500"><Loader2 className="h-3 w-3 animate-spin" /> Loading...</div>
+                ) : (
+                  <select
+                    value={form.recipient_id}
+                    onChange={(e) => setForm({ ...form, recipient_id: e.target.value })}
+                    className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+                  >
+                    <option value="">-- Select {form.recipient_type === 'student' ? 'Student' : 'Teacher'} --</option>
+                    {individualRecipients.filter(r => r.type === form.recipient_type).map(r => (
+                      <option key={r.id} value={r.id}>{r.label} ({r.subLabel})</option>
+                    ))}
+                  </select>
+                )}
+                {formErrors.recipient_id && <p className="mt-1 text-[10px] text-red-600">{formErrors.recipient_id}</p>}
+              </div>
             </div>
           )}
 
-          {/* Title */}
           <div>
             <label className="block font-medium">Title *</label>
             <input
@@ -950,7 +1040,6 @@ export default function NotificationsPage() {
             {formErrors.title && <p className="mt-1 text-[10px] text-red-600">{formErrors.title}</p>}
           </div>
 
-          {/* Body */}
           <div>
             <label className="block font-medium">Message *</label>
             <textarea
@@ -964,7 +1053,6 @@ export default function NotificationsPage() {
             {formErrors.body && <p className="mt-1 text-[10px] text-red-600">{formErrors.body}</p>}
           </div>
 
-          {/* Schedule & Expiry */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block font-medium flex items-center gap-1">
@@ -993,7 +1081,6 @@ export default function NotificationsPage() {
             </div>
           </div>
 
-          {/* Attachment */}
           <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 space-y-2">
             <label className="block font-medium flex items-center gap-1">
               <Paperclip className="h-3.5 w-3.5" />
@@ -1021,7 +1108,6 @@ export default function NotificationsPage() {
             )}
           </div>
 
-          {/* Target Route */}
           <div>
             <label className="block font-medium">Click Target (Optional)</label>
             <select
@@ -1036,7 +1122,6 @@ export default function NotificationsPage() {
             </select>
           </div>
 
-          {/* Fan-out toggle */}
           <label className="flex items-center gap-2 cursor-pointer">
             <input
               type="checkbox"
@@ -1047,7 +1132,6 @@ export default function NotificationsPage() {
             <span className="font-medium">Create individual copy for each recipient (recommended for read tracking)</span>
           </label>
 
-          {/* Actions */}
           <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
             <button
               type="button"

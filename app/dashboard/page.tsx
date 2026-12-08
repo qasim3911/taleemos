@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
 import { useSchool } from '@/components/dashboard/school-context-provider';
 import {
@@ -47,36 +48,20 @@ interface DashboardMetrics {
 }
 
 const EMPTY_METRICS: DashboardMetrics = {
-  totalStudents: 0,
-  activeStudents: 0,
-  totalTeachers: 0,
-  totalStaff: 0,
-  presentToday: 0,
-  lateToday: 0,
-  absentToday: 0,
-  leaveToday: 0,
-  studentsNotMarked: 0,
-  studentAttendancePct: null,
-  teacherMarked: 0,
-  teacherAttendancePct: null,
-  monthlyFeeCollection: 0,
-  pendingFees: 0,
-  admissionsThisYear: 0,
-  upcomingExams: 0,
-  liveOrUpcomingClasses: 0,
-  teacherAppAccounts: 0,
-  studentAppAccounts: 0,
+  totalStudents: 0, activeStudents: 0, totalTeachers: 0, totalStaff: 0,
+  presentToday: 0, lateToday: 0, absentToday: 0, leaveToday: 0, studentsNotMarked: 0,
+  studentAttendancePct: null, teacherMarked: 0, teacherAttendancePct: null,
+  monthlyFeeCollection: 0, pendingFees: 0, admissionsThisYear: 0,
+  upcomingExams: 0, liveOrUpcomingClasses: 0, teacherAppAccounts: 0, studentAppAccounts: 0,
 };
 
 const CHART_COLORS = ['#0f766e', '#0284c7', '#d97706', '#4f46e5', '#16a34a', '#dc2626', '#7c3aed', '#0891b2'];
 
-/** FIX #16: left / withdrawn students roster se exclude (attendance page ke sath consistent) */
 const INACTIVE_STATUSES = new Set([
   'inactive', 'left', 'withdrawn', 'tc_issued', 'expelled',
   'graduated', 'archived', 'deleted', 'resigned', 'terminated', 'suspended',
 ]);
 
-/** FIX #17: pending fees se exclude hone wale statuses (spellings ke saath) */
 const SETTLED_VOUCHER_STATUSES = new Set([
   'paid', 'settled', 'completed', 'cleared', 'cancelled', 'canceled',
   'void', 'voided', 'waived', 'written_off', 'writeoff', 'refunded',
@@ -86,7 +71,6 @@ const FAILED_PAYMENT_STATUSES = new Set([
   'failed', 'cancelled', 'canceled', 'rejected', 'refunded', 'pending', 'reversed',
 ]);
 
-/** FIX #9: sirf approved / published marks (draft & submitted exclude) */
 const APPROVED_MARK_STATUSES = new Set(['approved', 'published', 'verified', 'final', 'released']);
 const REJECTED_MARK_STATUSES = new Set(['draft', 'submitted', 'pending', 'rejected', 'unapproved']);
 
@@ -122,15 +106,12 @@ const b = (r: Row, ...keys: string[]): boolean | null => {
 };
 
 /* ------------------------------------------------------------------ */
-/* FIX #7: LOCAL date helpers (UTC drift khatam)                      */
+/* LOCAL date helpers                                                 */
 /* ------------------------------------------------------------------ */
 
 const pad = (x: number) => String(x).padStart(2, '0');
-
-/** Local calendar date — Pakistan (UTC+5) mein "aaj" sahi rahega */
 const localIso = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
-/** timestamptz ko LOCAL date mein badlo (payment month attribution sahi) */
 const localIsoFromTs = (ts: string): string => {
   if (!ts) return '';
   const d = new Date(ts);
@@ -144,7 +125,6 @@ const addDays = (iso: string, days: number) => {
   return localIso(dt);
 };
 
-/** FIX #8: 'Unknown' bucket hatao — proper连续 months with zero-fill */
 const lastNMonths = (count: number, anchorIso: string): string[] => {
   const [y, m] = anchorIso.split('-').map(Number);
   const out: string[] = [];
@@ -161,14 +141,12 @@ const monthLabel = (key: string) => {
 };
 
 /* ------------------------------------------------------------------ */
-/* Generic query runner with column / order fallback + error capture   */
-/* FIX #6 (limits & ranges) + FIX #12 (errors never silent)            */
+/* Generic query runner                                               */
 /* ------------------------------------------------------------------ */
 
 type FilterOp = 'eq' | 'gte' | 'lte' | 'gt' | 'in' | 'is';
 interface QFilter { col: string; op: FilterOp; val?: unknown }
 interface QOpts { order?: { col: string; asc: boolean }; limit?: number }
-
 interface QResult { rows: Row[]; error?: string; usedCols?: string }
 
 export default function SchoolDashboardPage() {
@@ -189,7 +167,6 @@ export default function SchoolDashboardPage() {
   const [recentNotifications, setRecentNotifications] = useState<Array<{ id: string; title: string; body: string; created_at: string }>>([]);
   const [notificationSource, setNotificationSource] = useState<'announcements' | 'broadcast'>('announcements');
 
-  // FIX #13: race-condition guard + debounce
   const loadSeq = useRef(0);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -197,7 +174,6 @@ export default function SchoolDashboardPage() {
     const seq = ++loadSeq.current;
     const supabase = createSupabaseBrowserClient();
 
-    // FIX #12: pehle ye `return` loading=true forever chhor deta tha
     if (!supabase) {
       setDataErrors(['Supabase client configured nahi hai. .env mein SUPABASE_URL / ANON_KEY check karein.']);
       setLoading(false);
@@ -211,7 +187,6 @@ export default function SchoolDashboardPage() {
     const sixMonthsAgoIso = `${lastNMonths(6, today)[0]}-01`;
     const horizonIso = addDays(today, 90);
 
-    /** Multi-column-set + order fallback runner */
     const run = async (
       table: string,
       colSets: string[],
@@ -222,7 +197,7 @@ export default function SchoolDashboardPage() {
       for (const cols of colSets) {
         for (const withOrder of opts.order ? [true, false] : [false]) {
           try {
-            let q: any = supabase.from(table).select(cols);
+            let q = supabase.from(table).select(cols) as any;
             for (const f of filters) {
               if (f.op === 'eq') q = q.eq(f.col, f.val);
               else if (f.op === 'gte') q = q.gte(f.col, f.val);
@@ -246,28 +221,16 @@ export default function SchoolDashboardPage() {
     };
 
     try {
-      /* ---------------- Phase 1: parallel base data ---------------- */
       const [
-        studentsRes,
-        teachersRes,
-        classesRes,
-        studentAttRes,
-        teacherAttRes,
-        vouchersRes,
-        paymentsRes,
-        examsRes,
-        onlineRes,
-        auditRes,
-        announcementsRes,
+        studentsRes, teachersRes, classesRes, studentAttRes, teacherAttRes,
+        vouchersRes, paymentsRes, examsRes, onlineRes, auditRes, announcementsRes,
       ] = await Promise.all([
-        // FIX #5: user_id + app_blocked select (app account count sahi)
         run('students',
           ['id,status,class_id,admission_date,app_access_enabled,app_blocked,user_id',
            'id,status,class_id,admission_date,app_access_enabled'],
           [{ col: 'school_id', op: 'eq', val: school.id }],
           { limit: 10000 }),
 
-        // FIX #4: is_teaching_staff select (designation string par bharosa nahi)
         run('teachers',
           ['id,designation,status,is_teaching_staff,app_access_enabled,app_blocked,user_id',
            'id,designation,status,app_access_enabled'],
@@ -278,29 +241,18 @@ export default function SchoolDashboardPage() {
           [{ col: 'school_id', op: 'eq', val: school.id }], { limit: 500 }),
 
         run('student_attendance', ['student_id,status', 'status'],
-          [
-            { col: 'school_id', op: 'eq', val: school.id },
-            { col: 'attendance_date', op: 'eq', val: today },
-          ],
+          [{ col: 'school_id', op: 'eq', val: school.id }, { col: 'attendance_date', op: 'eq', val: today }],
           { limit: 20000 }),
 
-        // FIX #12b: staff_attendance fallback (table name variance)
         (async () => {
           const primary = await run('teacher_attendance', ['teacher_id,status', 'status'],
-            [
-              { col: 'school_id', op: 'eq', val: school.id },
-              { col: 'attendance_date', op: 'eq', val: today },
-            ], { limit: 5000 });
+            [{ col: 'school_id', op: 'eq', val: school.id }, { col: 'attendance_date', op: 'eq', val: today }], { limit: 5000 });
           if (primary.rows.length > 0 || !primary.error) return primary;
           errors.pop();
           return run('staff_attendance', ['teacher_id,staff_id,status', 'status'],
-            [
-              { col: 'school_id', op: 'eq', val: school.id },
-              { col: 'attendance_date', op: 'eq', val: today },
-            ], { limit: 5000 });
+            [{ col: 'school_id', op: 'eq', val: school.id }, { col: 'attendance_date', op: 'eq', val: today }], { limit: 5000 });
         })(),
 
-        // FIX #6: bounded + remaining_balance select
         run('fee_vouchers',
           ['id,total_amount_pkr,paid_amount_pkr,remaining_balance_pkr,status,due_date',
            'id,total_amount_pkr,paid_amount_pkr,status,due_date',
@@ -308,22 +260,16 @@ export default function SchoolDashboardPage() {
           [{ col: 'school_id', op: 'eq', val: school.id }],
           { order: { col: 'due_date', asc: false }, limit: 5000 }),
 
-        // FIX #6 + #7: sirf last 6 months, local-date attribution
         run('fee_payments',
           ['amount_paid,paid_at,status', 'amount_paid,paid_at'],
-          [
-            { col: 'school_id', op: 'eq', val: school.id },
-            { col: 'paid_at', op: 'gte', val: `${sixMonthsAgoIso}T00:00:00` },
-          ],
-          { order: { col: 'paid_at', asc: false }, limit: 5000 }),
+          [{ col: 'school_id', op: 'eq', val: school.id }, { col: 'paid_at', op: 'gte', val: `${sixMonthsAgoIso}T00:00:00` }],
+          { order: { col: 'paid_at', asc: false }, limit: 20000 }),
 
-        // FIX #10: status + end_date select
         run('exams',
           ['id,title,start_date,end_date,status', 'id,title,start_date,status', 'id,title,start_date'],
           [{ col: 'school_id', op: 'eq', val: school.id }],
           { order: { col: 'start_date', asc: false }, limit: 500 }),
 
-        // FIX #11: scheduled_at select
         run('online_classes',
           ['id,status,scheduled_at', 'id,status'],
           [{ col: 'school_id', op: 'eq', val: school.id }],
@@ -333,10 +279,8 @@ export default function SchoolDashboardPage() {
           [{ col: 'school_id', op: 'eq', val: school.id }],
           { order: { col: 'created_at', asc: false }, limit: 8 }),
 
-        // FIX #15: school-wide announcements (students ke private alerts nahi)
         run('announcements',
-          ['id,title,body,message,content,created_at,published_at',
-           'id,title,body,created_at'],
+          ['id,title,body,message,content,created_at,published_at', 'id,title,body,created_at'],
           [{ col: 'school_id', op: 'eq', val: school.id }],
           { order: { col: 'created_at', asc: false }, limit: 6 }),
       ]);
@@ -345,27 +289,17 @@ export default function SchoolDashboardPage() {
       const tListRaw = teachersRes.rows;
       const eList = examsRes.rows;
 
-      /* ---------------- Phase 2: bounded exam marks ---------------- */
-      // FIX #6 + #9: sirf recent exams ke marks + approval/attendance columns
-      const recentExamIds = eList
-        .map((e) => s(e, 'id'))
-        .filter(Boolean)
-        .slice(0, 12);
+      const recentExamIds = eList.map((e) => s(e, 'id')).filter(Boolean).slice(0, 12);
 
       const marksRes = recentExamIds.length > 0
         ? await run('exam_marks',
             ['exam_id,student_id,subject_id,total_marks,obtained_marks,approval_status,attendance_status',
              'exam_id,student_id,subject_id,total_marks,obtained_marks,approval_status',
              'exam_id,total_marks,obtained_marks'],
-            [
-              { col: 'school_id', op: 'eq', val: school.id },
-              { col: 'exam_id', op: 'in', val: recentExamIds },
-            ],
+            [{ col: 'school_id', op: 'eq', val: school.id }, { col: 'exam_id', op: 'in', val: recentExamIds }],
             { limit: 20000 })
         : { rows: [] as Row[] };
 
-      /* ---------------- Roster ---------------- */
-      // FIX #16: inactive/left/withdrawn exclude
       const roster = sListRaw.filter((r) => !INACTIVE_STATUSES.has(s(r, 'status').toLowerCase()));
       const rosterIds = new Set(roster.map((r) => s(r, 'id')).filter(Boolean));
       const activeStudents = roster.filter((r) => {
@@ -376,7 +310,6 @@ export default function SchoolDashboardPage() {
       const staffRows = tListRaw.filter((r) => !INACTIVE_STATUSES.has(s(r, 'status').toLowerCase()));
       const totalStaff = staffRows.length;
 
-      // FIX #4: reliable boolean flag first, designation fallback
       const totalTeachers = staffRows.filter((r) => {
         const flag = b(r, 'is_teaching_staff');
         if (flag !== null) return flag;
@@ -384,10 +317,8 @@ export default function SchoolDashboardPage() {
         return /teach|lectur|faculty|instruct|tutor|master|ustad/.test(d);
       }).length;
 
-      /* ---------------- Attendance (FIX #2: normalize case) ---------------- */
       const norm = (v: string) => v.trim().toLowerCase();
 
-      // duplicate scans protect: ek student ka ek hi record per day
       const studentDayMap = new Map<string, string>();
       for (const r of studentAttRes.rows) {
         const sid = s(r, 'student_id');
@@ -410,17 +341,17 @@ export default function SchoolDashboardPage() {
         }
       }
 
-      // FIX #19: Present aur Late alag cards
       const presentToday = attCounts.present;
       const lateToday = attCounts.late;
       const absentToday = attCounts.absent;
       const leaveToday = attCounts.leave;
       const studentsNotMarked = Math.max(0, activeStudents - markedStudents);
-      const studentAttendancePct = markedStudents > 0
-        ? Math.round(((presentToday + lateToday) / markedStudents) * 100)
+      
+      // ✅ FIX: Student Attendance % ab TOTAL ACTIVE STUDENTS ke hisaab se calculate hogi
+      const studentAttendancePct = activeStudents > 0
+        ? Math.round(((presentToday + lateToday) / activeStudents) * 100)
         : null;
 
-      /* ---------------- Teacher attendance (FIX #3) ---------------- */
       const teacherDayMap = new Map<string, string>();
       for (const r of teacherAttRes.rows) {
         const tid = s(r, 'teacher_id', 'staff_id');
@@ -438,22 +369,19 @@ export default function SchoolDashboardPage() {
         teacherMarked += 1;
         if (st === 'present' || st === 'late') teacherPresent += 1;
       }
-      // Denominator = MARKED teachers (poora staff nahi). 0 marked → null ("—", holiday/not-marked)
-      const teacherAttendancePct = teacherMarked > 0
-        ? Math.round((teacherPresent / teacherMarked) * 100)
+      
+      const teacherAttendancePct = totalTeachers > 0
+        ? Math.round((teacherPresent / totalTeachers) * 100)
         : null;
 
-      /* ---------------- Fees ---------------- */
       const validPayments = paymentsRes.rows.filter(
         (p) => !FAILED_PAYMENT_STATUSES.has(s(p, 'status').toLowerCase())
       );
 
-      // FIX #7: local month attribution
       const monthlyFeeCollection = validPayments
         .filter((p) => localIsoFromTs(s(p, 'paid_at')).startsWith(monthPrefix))
         .reduce((acc, p) => acc + n(p, 'amount_paid'), 0);
 
-      // FIX #17: remaining_balance preferred + expanded status list
       const pendingFees = vouchersRes.rows
         .filter((v) => !SETTLED_VOUCHER_STATUSES.has(s(v, 'status').toLowerCase()))
         .reduce((acc, v) => {
@@ -462,8 +390,6 @@ export default function SchoolDashboardPage() {
           return acc + Math.max(0, n(v, 'total_amount_pkr') - n(v, 'paid_amount_pkr'));
         }, 0);
 
-      /* ---------------- Exams & online classes ---------------- */
-      // FIX #10: null date exclude + 90-day window + cancelled/completed exclude
       const upcomingExams = eList.filter((e) => {
         const start = s(e, 'start_date').slice(0, 10);
         if (!start) return false;
@@ -472,7 +398,6 @@ export default function SchoolDashboardPage() {
         return start >= today && start <= horizonIso;
       }).length;
 
-      // FIX #11: sirf live / aaj ya aage ki classes
       const liveOrUpcomingClasses = onlineRes.rows.filter((c) => {
         const st = s(c, 'status').toLowerCase();
         if (st === 'cancelled' || st === 'canceled' || st === 'completed' || st === 'ended') return false;
@@ -482,21 +407,17 @@ export default function SchoolDashboardPage() {
         return localIsoFromTs(when) >= today;
       }).length;
 
-      /* ---------------- App accounts (FIX #5) ---------------- */
       const hasApp = (r: Row) =>
         Boolean(s(r, 'user_id')) && b(r, 'app_access_enabled') !== false && b(r, 'app_blocked') !== true;
       const teacherAppAccounts = staffRows.filter(hasApp).length;
       const studentAppAccounts = roster.filter(hasApp).length;
 
-      // FIX #18: label "Admissions This Year"
       const admissionsThisYear = roster.filter((r) =>
         s(r, 'admission_date').startsWith(yearPrefix)
       ).length;
 
-      /* ---------------- Charts ---------------- */
       const months = lastNMonths(6, today);
 
-      // FIX #8: zero-filled continuous months, koi 'Unknown' nahi
       const feeByMonth = new Map<string, number>(months.map((m) => [m, 0]));
       for (const p of validPayments) {
         const iso = localIsoFromTs(s(p, 'paid_at'));
@@ -512,17 +433,15 @@ export default function SchoolDashboardPage() {
         if (!iso) continue;
         const m = iso.slice(0, 7);
         if (admByMonth.has(m)) admByMonth.set(m, (admByMonth.get(m) ?? 0) + 1);
-        else if (m < months[0]) preWindowCount += 1; // FIX #1 ka seed
+        else if (m < months[0]) preWindowCount += 1;
       }
 
-      // FIX #1: Enrollment Growth = TRUE cumulative total (pre-window seed ke sath)
       let running = preWindowCount;
       const enrollmentPoints = months.map((m) => {
         running += admByMonth.get(m) ?? 0;
         return { month: monthLabel(m), students: running };
       });
 
-      // Class distribution: inactive excluded, sorted, top 7 + Other
       const classNameMap = new Map<string, string>(
         classesRes.rows.map((c) => [s(c, 'id'), s(c, 'name', 'name_en') || 'Class'])
       );
@@ -538,7 +457,6 @@ export default function SchoolDashboardPage() {
       const classDist = topClasses.map(([name, value]) => ({ name, value }));
       if (otherTotal > 0) classDist.push({ name: 'Other', value: otherTotal });
 
-      // FIX #9: draft/unapproved + absent marks exclude, dedupe per student/subject
       const examNameMap = new Map<string, string>(eList.map((e) => [s(e, 'id'), s(e, 'title') || 'Exam']));
       const examAgg = new Map<string, { max: number; obt: number }>();
       const seenMarks = new Set<string>();
@@ -555,12 +473,17 @@ export default function SchoolDashboardPage() {
         seenMarks.add(dedupeKey);
 
         const max = n(m, 'total_marks');
-        if (max <= 0) continue;
         const curr = examAgg.get(eid) ?? { max: 0, obt: 0 };
-        curr.max += max;
-        curr.obt += n(m, 'obtained_marks');
+        if (max <= 0) {
+          curr.max += 1;
+          curr.obt += 0;
+        } else {
+          curr.max += max;
+          curr.obt += n(m, 'obtained_marks');
+        }
         examAgg.set(eid, curr);
       }
+      
       const examPerf = recentExamIds
         .filter((id) => examAgg.has(id))
         .map((id) => {
@@ -572,7 +495,6 @@ export default function SchoolDashboardPage() {
         })
         .reverse();
 
-      /* ---------------- Notifications (FIX #15) ---------------- */
       let notifRows = announcementsRes.rows.map((r) => ({
         id: s(r, 'id'),
         title: s(r, 'title') || 'Announcement',
@@ -582,7 +504,6 @@ export default function SchoolDashboardPage() {
       let notifSource: 'announcements' | 'broadcast' = 'announcements';
 
       if (notifRows.length === 0) {
-        // fallback: sirf BROADCAST notifications (kisi student ko targeted nahi)
         const bRes = await run('notifications',
           ['id,title,body,message,created_at,student_id,recipient_user_id,user_id,recipient_id',
            'id,title,body,created_at'],
@@ -607,29 +528,13 @@ export default function SchoolDashboardPage() {
         notifSource = 'broadcast';
       }
 
-      /* ---------------- Commit (race guard) ---------------- */
-      if (seq !== loadSeq.current) return; // stale response ignore
+      if (seq !== loadSeq.current) return;
 
       setMetrics({
-        totalStudents: roster.length,
-        activeStudents,
-        totalTeachers,
-        totalStaff,
-        presentToday,
-        lateToday,
-        absentToday,
-        leaveToday,
-        studentsNotMarked,
-        studentAttendancePct,
-        teacherMarked,
-        teacherAttendancePct,
-        monthlyFeeCollection,
-        pendingFees,
-        admissionsThisYear,
-        upcomingExams,
-        liveOrUpcomingClasses,
-        teacherAppAccounts,
-        studentAppAccounts,
+        totalStudents: roster.length, activeStudents, totalTeachers, totalStaff,
+        presentToday, lateToday, absentToday, leaveToday, studentsNotMarked, studentAttendancePct,
+        teacherMarked, teacherAttendancePct, monthlyFeeCollection, pendingFees, admissionsThisYear,
+        upcomingExams, liveOrUpcomingClasses, teacherAppAccounts, studentAppAccounts,
       });
 
       setFeeChart(months.map((m) => ({ month: monthLabel(m), collected: feeByMonth.get(m) ?? 0 })));
@@ -645,10 +550,7 @@ export default function SchoolDashboardPage() {
       setExamPerfChart(examPerf);
       setRecentActivities(
         auditRes.rows.map((r) => ({
-          id: s(r, 'id'),
-          action: s(r, 'action'),
-          table_name: s(r, 'table_name'),
-          created_at: s(r, 'created_at'),
+          id: s(r, 'id'), action: s(r, 'action'), table_name: s(r, 'table_name'), created_at: s(r, 'created_at'),
         }))
       );
       setRecentNotifications(notifRows);
@@ -656,7 +558,6 @@ export default function SchoolDashboardPage() {
       setDataErrors(errors);
       setLastUpdated(new Date().toLocaleTimeString());
     } catch (e) {
-      // FIX #12: network throw par bhi loading clear + error visible
       if (seq === loadSeq.current) {
         setDataErrors([e instanceof Error ? e.message : 'Dashboard load failed.']);
       }
@@ -665,20 +566,16 @@ export default function SchoolDashboardPage() {
     }
   }, [school.id]);
 
-  /* ------------------------------------------------------------------ */
-  /* Mount + realtime (FIX #13 debounce, #14 POST guard)                  */
-  /* ------------------------------------------------------------------ */
   useEffect(() => {
     void loadDashboard();
 
-    // FIX #14: read-only page par har mount POST nahi — din mein ek baar
     const today = localIso(new Date());
     const guardKey = `fees-autogen-${school.id}-${today}`;
     let alreadyRan = false;
     try {
       alreadyRan = sessionStorage.getItem(guardKey) === '1';
       if (!alreadyRan) sessionStorage.setItem(guardKey, '1');
-    } catch { /* private mode */ }
+    } catch {}
 
     if (!alreadyRan) {
       void fetch('/api/fees/auto-generate', {
@@ -691,7 +588,6 @@ export default function SchoolDashboardPage() {
           if (res && Number(res.createdCount) > 0) void loadDashboard();
         })
         .catch((err) => {
-          // silent nahi — surface karo
           setDataErrors((prev) => [...prev, `Fee auto-generate: ${err?.message || 'failed'}`]);
         });
     }
@@ -699,13 +595,11 @@ export default function SchoolDashboardPage() {
     const supabase = createSupabaseBrowserClient();
     if (!supabase) return;
 
-    // FIX #13: 800ms debounce — bulk marking par query storm nahi
     const scheduleReload = () => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
       debounceRef.current = setTimeout(() => { void loadDashboard(); }, 800);
     };
 
-    // FIX #13b: saari relevant tables watch
     const watchTables = [
       'student_attendance', 'teacher_attendance', 'staff_attendance',
       'students', 'teachers', 'fee_payments', 'fee_vouchers',
@@ -713,12 +607,15 @@ export default function SchoolDashboardPage() {
     ];
 
     let channel = supabase.channel(`dashboard-sync-${school.id}`);
+    
     for (const table of watchTables) {
-      channel = channel.on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table, filter: `school_id=eq.${school.id}` },
-        scheduleReload
-      );
+      for (const event of ['INSERT', 'UPDATE']) {
+        channel = channel.on(
+          'postgres_changes',
+          { event, schema: 'public', table, filter: `school_id=eq.${school.id}` },
+          scheduleReload
+        );
+      }
     }
     channel.subscribe();
 
@@ -728,9 +625,6 @@ export default function SchoolDashboardPage() {
     };
   }, [loadDashboard, school.id]);
 
-  /* ------------------------------------------------------------------ */
-  /* Cards                                                             */
-  /* ------------------------------------------------------------------ */
   const pctText = (v: number | null) => (v === null ? '—' : `${v}%`);
 
   const statCards = useMemo(() => [
@@ -742,8 +636,9 @@ export default function SchoolDashboardPage() {
     { label: 'Late Today', value: metrics.lateToday.toLocaleString(), tone: 'warn' },
     { label: 'Absent Today', value: metrics.absentToday.toLocaleString(), tone: 'bad' },
     { label: 'On Leave Today', value: metrics.leaveToday.toLocaleString() },
-    { label: 'Students Not Marked', value: metrics.studentsNotMarked.toLocaleString(), tone: metrics.studentsNotMarked > 0 ? 'warn' : undefined },
-    { label: 'Student Attendance %', value: pctText(metrics.studentAttendancePct), hint: 'Present + Late ÷ marked' },
+    { label: 'Students Not Marked', value: metrics.studentsNotMarked.toLocaleString(), tone: metrics.studentsNotMarked > 0 ? 'warn' : undefined, href: '/dashboard/attendance' },
+    // ✅ FIX: Hint text bhi update kar diya gaya hai
+    { label: 'Student Attendance %', value: pctText(metrics.studentAttendancePct), hint: 'Present + Late ÷ Total Active Students' },
     { label: 'Teacher Attendance %', value: pctText(metrics.teacherAttendancePct), hint: `${metrics.teacherMarked} marked today` },
     { label: 'Monthly Fee Collection', value: `PKR ${metrics.monthlyFeeCollection.toLocaleString()}` },
     { label: 'Pending Fees', value: `PKR ${metrics.pendingFees.toLocaleString()}`, tone: metrics.pendingFees > 0 ? 'warn' : undefined },
@@ -781,7 +676,6 @@ export default function SchoolDashboardPage() {
         </button>
       </div>
 
-      {/* FIX #12: errors ab visible hain (pehle chup jate the) */}
       {dataErrors.length > 0 && (
         <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4">
           <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
@@ -796,22 +690,33 @@ export default function SchoolDashboardPage() {
       )}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
-        {statCards.map((card) => (
-          <div
-            key={card.label}
-            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4"
-          >
-            <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
-              {card.label}
-            </p>
-            <p className={`mt-1.5 font-mono-tabular text-lg font-bold ${toneClass(card.tone)}`}>
-              {loading ? '—' : card.value}
-            </p>
-            {card.hint && (
-              <p className="mt-0.5 text-[10px] text-slate-400 truncate">{card.hint}</p>
-            )}
-          </div>
-        ))}
+        {statCards.map((card) => {
+          const CardContent = (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 h-full">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                {card.label}
+              </p>
+              <p className={`mt-1.5 font-mono-tabular text-lg font-bold ${toneClass(card.tone)}`}>
+                {loading ? (
+                  <span className="inline-block h-5 w-16 bg-slate-200 dark:bg-slate-700 rounded animate-pulse" />
+                ) : (
+                  card.value
+                )}
+              </p>
+              {card.hint && (
+                <p className="mt-0.5 text-[10px] text-slate-400 truncate">{card.hint}</p>
+              )}
+            </div>
+          );
+
+          return card.href ? (
+            <Link key={card.label} href={card.href} className="block hover:ring-2 hover:ring-teal-500/50 transition-all rounded-xl">
+              {CardContent}
+            </Link>
+          ) : (
+            <div key={card.label}>{CardContent}</div>
+          );
+        })}
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
