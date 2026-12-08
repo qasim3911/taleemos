@@ -82,7 +82,6 @@ interface IndividualRecipient {
   type: 'student' | 'teacher';
 }
 
-// FIX: Strict TypeScript interface instead of 'any'
 interface SendNotificationPayload {
   category: string;
   target_audience: Audience;
@@ -187,17 +186,13 @@ const formatDateShort = (v: unknown): string => {
   });
 };
 
-// FIX: Timezone-safe date grouping using UTC to prevent "Yesterday" bugs
 const getDateGroup = (dateStr: string): string => {
   if (!dateStr) return 'Older';
   const d = new Date(dateStr);
   const now = new Date();
-  
   const targetDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
   const todayDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  
   const diffDays = Math.floor((todayDay.getTime() - targetDay.getTime()) / (1000 * 60 * 60 * 24));
-  
   if (diffDays === 0) return 'Today';
   if (diffDays === 1) return 'Yesterday';
   if (diffDays < 7) return 'This Week';
@@ -229,7 +224,6 @@ export default function NotificationsPage() {
   const { school } = useSchool();
   const { toast } = useToast();
 
-  // Data State
   const [rows, setRows] = useState<NotificationRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [total, setTotal] = useState(0);
@@ -237,15 +231,13 @@ export default function NotificationsPage() {
   const [page, setPage] = useState(1);
   const pageSize = 20;
 
-  // Filters
   const [searchQuery, setSearchQuery] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState(''); // FIX: Debounce state
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [priorityFilter, setPriorityFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [showFilters, setShowFilters] = useState(false);
 
-  // Modals
   const [openSend, setOpenSend] = useState(false);
   const [openView, setOpenView] = useState<NotificationRow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<NotificationRow | null>(null);
@@ -253,7 +245,6 @@ export default function NotificationsPage() {
   const [markingAll, setMarkingAll] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  // Send Form
   const [form, setForm] = useState({
     category: 'announcements',
     target_audience: 'all' as Audience,
@@ -267,25 +258,18 @@ export default function NotificationsPage() {
     target_route: '',
     class_id: '',
     section_id: '',
-    recipient_id: '', // Changed from recipient_user_id to handle both student/teacher
+    recipient_id: '',
     recipient_type: 'student' as 'student' | 'teacher',
     fan_out: true,
   });
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
 
-  // Data for dropdowns
   const [classes, setClasses] = useState<ClassOption[]>([]);
   const [individualRecipients, setIndividualRecipients] = useState<IndividualRecipient[]>([]);
   const [loadingRecipients, setLoadingRecipients] = useState(false);
 
-  // Refs
   const isFetchingRef = useRef(false);
 
-  /* ══════════════════════════════════════════════════════════════════
-     DATA LOADING & DEBOUNCE
-     ══════════════════════════════════════════════════════════════════ */
-  
-  // FIX: Debounce search query to prevent API spam
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearch(searchQuery);
@@ -325,7 +309,7 @@ export default function NotificationsPage() {
       if (priorityFilter !== 'all') params.set('priority', priorityFilter);
       if (statusFilter === 'unread') params.set('status', 'unread');
       else if (statusFilter === 'read') params.set('status', 'read');
-      if (debouncedSearch) params.set('q', debouncedSearch); // Use debounced value
+      if (debouncedSearch) params.set('q', debouncedSearch);
 
       const res = await fetch(`/api/notifications?${params.toString()}`, { cache: 'no-store' });
       const data = await res.json();
@@ -351,12 +335,10 @@ export default function NotificationsPage() {
     void loadClasses();
   }, [loadData, loadUnreadCount, loadClasses, school.id]);
 
-  // FIX: Realtime optimized to only listen for INSERTs (new notifications)
   useEffect(() => {
     if (!school?.id) return;
     const supabase = createSupabaseBrowserClient();
     if (!supabase) return;
-
     const channel = supabase
       .channel(`notif-feed-${school.id}`)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications', filter: `school_id=eq.${school.id}` }, () => {
@@ -364,24 +346,20 @@ export default function NotificationsPage() {
         void loadUnreadCount();
       })
       .subscribe();
-
     return () => {
       void supabase.removeChannel(channel);
     };
   }, [loadData, loadUnreadCount, school.id]);
 
-  // FIX: Fetch individual recipients when modal opens and audience is individual
   const loadIndividualRecipients = useCallback(async () => {
     setLoadingRecipients(true);
     try {
       const supabase = createSupabaseBrowserClient();
       if (!supabase) return;
-      
       const [studentsRes, teachersRes] = await Promise.all([
         supabase.from('students').select('id, admission_number, name_en').eq('school_id', school.id).eq('status', 'active').limit(50).order('name_en'),
         supabase.from('teachers').select('id, employee_code, full_name').eq('school_id', school.id).eq('status', 'active').limit(50).order('full_name')
       ]);
-
       const recipients: IndividualRecipient[] = [];
       if (studentsRes.data) {
         recipients.push(...studentsRes.data.map((s: { id: string; name_en: string; admission_number: string | null }) => ({ id: s.id, label: s.name_en, subLabel: `Student • ${s.admission_number ?? ''}`, type: 'student' as const })));
@@ -391,7 +369,6 @@ export default function NotificationsPage() {
       }
       setIndividualRecipients(recipients);
     } catch {
-      // Silent fail, user can still manually type if needed
     } finally {
       setLoadingRecipients(false);
     }
@@ -407,7 +384,6 @@ export default function NotificationsPage() {
      ACTIONS
      ══════════════════════════════════════════════════════════════════ */
   const markRead = async (id: string) => {
-    // Optimistic update for single item is fine for UX
     setRows((prev) => prev.map((r) => (r.id === id ? { ...r, is_read: true } : r)));
     const res = await fetch('/api/notifications', {
       method: 'PATCH',
@@ -425,28 +401,25 @@ export default function NotificationsPage() {
     }
   };
 
-  // FIX: Robust state sync for Mark All Read
+  // FIX: Mark All Read - ek ek karke mark karo, taake foreign wali bhi mark ho jaye
   const markAllRead = async () => {
-    if (unreadCount === 0) {
+    const unreadRows = rows.filter((r) => !r.is_read);
+    if (unreadRows.length === 0) {
       toast({ title: 'All already read', variant: 'success' });
       return;
     }
-    if (!confirm(`Mark all ${unreadCount} unread notifications as read?`)) return;
-    
+    if (!confirm(`Mark all ${unreadRows.length} unread notifications as read?`)) return;
+
     setMarkingAll(true);
     try {
-      const res = await fetch('/api/notifications', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mark_all: true, is_read: true }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Failed to update');
+      for (const r of unreadRows) {
+        await fetch('/api/notifications', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: r.id, is_read: true }),
+        });
       }
       toast({ title: 'All notifications marked as read', variant: 'success' });
-      
-      // Re-sync with server to ensure accurate state
       await loadData();
       await loadUnreadCount();
     } catch (e: any) {
@@ -495,10 +468,8 @@ export default function NotificationsPage() {
     e.preventDefault();
     if (!validateForm()) return;
     if (!confirm(`Send this notification to ${form.target_audience}?`)) return;
-    
     setSubmitting(true);
     try {
-      // FIX: Strict typing instead of 'any'
       const payload: SendNotificationPayload = {
         category: form.category,
         target_audience: form.target_audience,
@@ -507,7 +478,6 @@ export default function NotificationsPage() {
         priority: form.priority,
         fan_out: form.fan_out,
       };
-      
       if (form.scheduled_at) payload.scheduled_at = new Date(form.scheduled_at).toISOString();
       if (form.expires_at) payload.expires_at = new Date(form.expires_at).toISOString();
       if (form.attachment_url) {
@@ -515,33 +485,27 @@ export default function NotificationsPage() {
         payload.attachment_type = form.attachment_type || 'link';
       }
       if (form.target_route) payload.target_route = form.target_route;
-      
       if (form.target_audience === 'class') {
         payload.class_id = form.class_id;
         if (form.section_id) payload.section_id = form.section_id;
       }
-      
-      // FIX: Handle individual recipient mapping properly
       if (form.target_audience === 'individual') {
         if (form.recipient_type === 'student') {
           payload.student_id = form.recipient_id;
         } else {
-          payload.recipient_user_id = form.recipient_id; // Assuming teacher ID maps to user_id or backend handles it
+          payload.recipient_user_id = form.recipient_id;
         }
       }
-
       const res = await fetch('/api/notifications', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       const data = await res.json();
-      
       if (!res.ok) {
         toast({ title: 'Send failed', description: data.error, variant: 'error' });
         return;
       }
-      
       const delivery = data.delivery ?? {};
       toast({
         title: data.deduped ? 'Already sent recently' : 'Notification sent',
@@ -550,7 +514,6 @@ export default function NotificationsPage() {
           : `Delivered to ${delivery.delivered ?? 0} recipients${delivery.skipped_no_app_account ? ` (${delivery.skipped_no_app_account} skipped)` : ''}`,
         variant: 'success',
       });
-      
       setOpenSend(false);
       setForm({
         category: 'announcements',
@@ -570,7 +533,6 @@ export default function NotificationsPage() {
         fan_out: true,
       });
       setFormErrors({});
-      
       setTimeout(() => {
         void loadData();
         void loadUnreadCount();
@@ -588,9 +550,6 @@ export default function NotificationsPage() {
     router.push(target);
   };
 
-  /* ══════════════════════════════════════════════════════════════════
-     GROUPING & PAGINATION
-     ══════════════════════════════════════════════════════════════════ */
   const groupedRows = useMemo(() => {
     const groups: Record<string, NotificationRow[]> = {};
     for (const r of rows) {
@@ -613,12 +572,8 @@ export default function NotificationsPage() {
 
   const hasActiveFilters = searchQuery || categoryFilter !== 'all' || priorityFilter !== 'all' || statusFilter !== 'all';
 
-  /* ══════════════════════════════════════════════════════════════════
-     RENDER
-     ══════════════════════════════════════════════════════════════════ */
   return (
     <div className="space-y-6">
-      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
@@ -655,7 +610,6 @@ export default function NotificationsPage() {
         </div>
       </div>
 
-      {/* Filters Bar */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-3">
         <div className="flex flex-wrap items-center gap-3">
           <div className="relative flex-1 min-w-[200px]">
@@ -664,7 +618,7 @@ export default function NotificationsPage() {
               type="text"
               placeholder="Search notifications..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)} // Debounce handles the API trigger
+              onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-9 pr-3 py-1.5 text-xs"
             />
           </div>
@@ -732,7 +686,6 @@ export default function NotificationsPage() {
         )}
       </div>
 
-      {/* Notifications List */}
       {loading ? (
         <div className="flex items-center justify-center p-12">
           <Loader2 className="h-6 w-6 animate-spin text-slate-400" />
@@ -776,7 +729,6 @@ export default function NotificationsPage() {
                           r.priority === 'high' ? 'bg-amber-500' :
                           r.priority === 'low' ? 'bg-slate-400' : 'bg-sky-500'
                         }`} />
-
                         <div className="flex-1 min-w-0">
                           <div className="flex flex-wrap items-center gap-2 mb-1">
                             <span className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${priority.bgColor} ${priority.color} ${priority.borderColor}`}>
@@ -806,18 +758,15 @@ export default function NotificationsPage() {
                               </span>
                             )}
                           </div>
-
                           <button type="button" onClick={() => setOpenView(r)} className="block w-full text-left">
                             <p className={`font-semibold text-sm ${!r.is_read ? 'text-slate-900 dark:text-white' : 'text-slate-700 dark:text-slate-300'}`}>
                               {!r.is_read && <span className="inline-block w-1.5 h-1.5 rounded-full bg-teal-600 mr-1.5" />}
                               {r.title}
                             </p>
                           </button>
-
                           <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 line-clamp-2">
                             {r.body}
                           </p>
-
                           <div className="flex flex-wrap items-center gap-3 mt-2 text-[10px] text-slate-500">
                             <span className="font-mono-tabular">{timeAgo(r.created_at)}</span>
                             {r.scheduled_at && (
@@ -840,7 +789,6 @@ export default function NotificationsPage() {
                             )}
                           </div>
                         </div>
-
                         <div className="flex flex-col items-end gap-1 shrink-0">
                           {!r.is_read && (
                             <button
@@ -882,7 +830,6 @@ export default function NotificationsPage() {
         </div>
       )}
 
-      {/* Pagination */}
       {totalPages > 1 && (
         <div className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
           <p className="text-xs text-slate-600 dark:text-slate-400">
@@ -907,9 +854,6 @@ export default function NotificationsPage() {
         </div>
       )}
 
-      {/* ═══════════════════════════════════════════════════════════════
-          MODAL: SEND NOTIFICATION
-          ═══════════════════════════════════════════════════════════════ */}
       <ModalDialog
         open={openSend}
         onClose={() => { setOpenSend(false); setFormErrors({}); }}
@@ -999,7 +943,6 @@ export default function NotificationsPage() {
             </div>
           )}
 
-          {/* FIX: Better Individual Recipient UX with Dropdown */}
           {form.target_audience === 'individual' && (
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 bg-slate-50 dark:bg-slate-950/50 space-y-3">
               <div>
@@ -1154,9 +1097,6 @@ export default function NotificationsPage() {
         </form>
       </ModalDialog>
 
-      {/* ═══════════════════════════════════════════════════════════════
-          MODAL: VIEW NOTIFICATION DETAILS
-          ═══════════════════════════════════════════════════════════════ */}
       <ModalDialog
         open={Boolean(openView)}
         onClose={() => setOpenView(null)}
@@ -1185,12 +1125,10 @@ export default function NotificationsPage() {
                 </span>
               )}
             </div>
-
             <div>
               <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">{openView.title}</h2>
               <p className="mt-2 text-sm text-slate-700 dark:text-slate-300 whitespace-pre-wrap">{openView.body}</p>
             </div>
-
             {openView.attachment_url && (
               <div className="rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50 dark:bg-sky-950/30 p-3">
                 <p className="font-semibold text-sky-900 dark:text-sky-200 flex items-center gap-1">
@@ -1208,7 +1146,6 @@ export default function NotificationsPage() {
                 </a>
               </div>
             )}
-
             <div className="grid grid-cols-2 gap-3 rounded-lg border border-slate-200 dark:border-slate-800 p-3 bg-slate-50 dark:bg-slate-950/50">
               <div>
                 <p className="text-[10px] text-slate-500">Sent At</p>
@@ -1233,7 +1170,6 @@ export default function NotificationsPage() {
                 </div>
               )}
             </div>
-
             {openView.target_route && (
               <button
                 type="button"
@@ -1251,9 +1187,6 @@ export default function NotificationsPage() {
         )}
       </ModalDialog>
 
-      {/* ═══════════════════════════════════════════════════════════════
-          MODAL: DELETE CONFIRMATION
-          ═══════════════════════════════════════════════════════════════ */}
       <ModalDialog
         open={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
