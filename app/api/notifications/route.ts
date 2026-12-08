@@ -775,9 +775,8 @@ export async function PATCH(request: Request) {
       else foreignRows.push(id);
     }
 
-    if (foreignRows.length > 0) {
-      return NextResponse.json({ error: 'Cannot change read state for another user.', code: 'foreign_recipient', blocked_ids: foreignRows }, { status: 403 });
-    }
+    // FIX: Foreign rows ko block nahi karna, bas skip karna hai
+    // taake apni wali notifications phir bhi read ho jayein, 403 na aaye
 
     let updated = 0;
     if (ownRows.length > 0) {
@@ -804,6 +803,7 @@ export async function PATCH(request: Request) {
       read_receipts_written: receiptsWritten,
       requested: ids.length,
       matched: rows.length,
+      skipped_foreign: foreignRows.length,
     });
 
   } catch (err) {
