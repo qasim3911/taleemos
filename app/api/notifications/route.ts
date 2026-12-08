@@ -666,7 +666,7 @@ export async function PATCH(request: Request) {
         let offset = 0;
         const limit = 500;
         while (true) {
-          let bQuery = db.from('notifications').select('id').eq('school_id', schoolId).is('recipient_user_id', null);
+          let bQuery = db.from('notifications').select('id').eq('school_id', schoolId);
           if (category) bQuery = bQuery.eq('category', category);
           const bRes = await bQuery.range(offset, offset + limit - 1);
           if (bRes.error) break;
