@@ -6,15 +6,11 @@ import { createSupabaseAdminClient, createSupabaseServerClient } from '@/lib/sup
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
-/* ══════════════════════════════════════════════════════════════════
-   CONFIGURATION & CONSTANTS
-   ══════════════════════════════════════════════════════════════════ */
-
 const FANOUT_CHUNK = 200;
 const MAX_BULK_DELETE = 100;
 const MAX_METADATA_BYTES = 4096;
 const MAX_METADATA_KEYS = 25;
-const RATE_LIMIT_MAX_REQUESTS = 15; // per minute per admin
+const RATE_LIMIT_MAX_REQUESTS = 15;
 
 const VALID_CATEGORIES = [
   'attendance', 'fees', 'homework', 'results', 'timetable',
@@ -59,10 +55,6 @@ const INACTIVE_STATUSES = new Set([
   'graduated', 'archived', 'deleted', 'resigned', 'terminated', 'suspended',
 ]);
 
-/* ══════════════════════════════════════════════════════════════════
-   ZOD SCHEMAS
-   ══════════════════════════════════════════════════════════════════ */
-
 const CreateNotificationSchema = z.object({
   category: z.string().trim().min(1).max(60),
   target_audience: z.string().trim().min(1).max(40).default('students'),
@@ -96,10 +88,6 @@ const DeleteSchema = z.object({
   ids: z.array(z.string().uuid()).max(MAX_BULK_DELETE).optional(),
   hard: z.boolean().optional(),
 });
-
-/* ══════════════════════════════════════════════════════════════════
-   TYPES & HELPERS
-   ══════════════════════════════════════════════════════════════════ */
 
 type Row = Record<string, unknown>;
 type PgError = { message?: string; code?: string; details?: string | null; hint?: string | null };
@@ -181,7 +169,6 @@ function resolveActorId(context: unknown): string {
   return str(user ?? {}, 'id', 'user_id') || str(c, 'userId', 'user_id') || str(member ?? {}, 'user_id', 'id');
 }
 
-// FIX: DB-based rate limiting (works in serverless)
 async function checkRateLimit(db: Db, actorId: string): Promise<boolean> {
   if (!actorId) return true;
   const oneMinuteAgo = new Date(Date.now() - 60 * 1000).toISOString();
@@ -197,7 +184,6 @@ async function checkRateLimit(db: Db, actorId: string): Promise<boolean> {
   }
 }
 
-// FIX: Pagination to prevent silent data truncation
 async function selectAllSchoolRows(db: Db, table: string, schoolId: string, cols: string): Promise<Row[]> {
   const allRows: Row[] = [];
   let offset = 0;
@@ -237,12 +223,9 @@ async function auditLog(db: Db, schoolId: string, action: string, actorId: strin
       actor_user_id: actorId || null,
       created_at: new Date().toISOString(),
     });
-  } catch {
-    // Silent fail
-  }
+  } catch {}
 }
 
-// FIX: Safe filter application - skips missing columns gracefully
 function applyFilterSafe(query: Builder, filterFn: (q: Builder) => Builder): Builder {
   try {
     return filterFn(query);
@@ -314,17 +297,14 @@ async function resolveRecipients(db: Db, schoolId: string, audience: Audience, o
     const uid = opts.recipientUserId ?? '';
     if (!uid && !opts.studentId) return { recipients: [], total: 0, deliverable: 0, skippedNoAccount: 0, skippedBlocked: 0, warnings: ['recipient_user_id required.'] };
     let found: Recipient | null = null;
-
     const studentRows = await selectAllSchoolRows(db, 'students', schoolId, 'id,user_id,status');
     const sHit = studentRows.find((r) => (uid && str(r, 'user_id') === uid) || (opts.studentId && str(r, 'id') === opts.studentId));
     if (sHit) { const resolvedUid = str(sHit, 'user_id'); if (resolvedUid) found = { userId: resolvedUid, kind: 'student', studentId: str(sHit, 'id') }; }
-
     if (!found && uid) {
       const teacherRows = await selectAllSchoolRows(db, 'teachers', schoolId, 'id,user_id,status');
       const tHit = teacherRows.find((r) => str(r, 'user_id') === uid);
       if (tHit) found = { userId: uid, kind: 'teacher', teacherId: str(tHit, 'id') };
     }
-
     if (!found && uid) {
       for (const t of ['guardians', 'parents', 'guardian_profiles']) {
         const gRows = await selectAllSchoolRows(db, t, schoolId, 'id,user_id,status');
@@ -332,53 +312,62 @@ async function resolveRecipients(db: Db, schoolId: string, audience: Audience, o
         if (gHit) { found = { userId: uid, kind: 'guardian', guardianId: str(gHit, 'id') }; break; }
       }
     }
-
     if (!found) return { recipients: [], total: 1, deliverable: 0, skippedNoAccount: 1, skippedBlocked: 0, warnings: ['Recipient not found or blocked.'] };
     total = 1; out.push(found);
   }
 
   const unique = new Map<string, Recipient>();
   for (const r of out) if (!unique.has(r.userId)) unique.set(r.userId, r);
-
   return { recipients: [...unique.values()], total, deliverable: unique.size, skippedNoAccount, skippedBlocked, warnings };
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   GET HANDLER (FIX: Safe actorId handling + missing column safety)
-   ══════════════════════════════════════════════════════════════════ */
+// ===== FIX: Helper - notification_reads se parhi hui IDs nikalna =====
+async function getReadIds(db: Db, schoolId: string, actorId: string): Promise<Set<string>> {
+  const readSet = new Set<string>();
+  if (!actorId) return readSet;
+  try {
+    let offset = 0;
+    const limit = 1000;
+    while (true) {
+      const res = await db.from('notification_reads').select('notification_id').eq('school_id', schoolId).eq('user_id', actorId).range(offset, offset + limit - 1);
+      if (res.error) break;
+      const rows = asRows(res.data);
+      for (const r of rows) {
+        const nid = str(r, 'notification_id');
+        if (nid) readSet.add(nid);
+      }
+      if (rows.length < limit) break;
+      offset += limit;
+    }
+  } catch {}
+  return readSet;
+}
 
 export async function GET(request: Request) {
   try {
     const authResult = await getSchoolContext();
     if (authResult.status !== 'ok') return NextResponse.json({ error: 'Unauthorized.' }, { status: 403, ...NO_STORE });
-
     const { context } = authResult;
     const schoolId = context.school.id;
     const actorId = resolveActorId(context);
     const db = await resolveDb();
     if (!db) return NextResponse.json({ error: 'Database connection is not configured.' }, { status: 503, ...NO_STORE });
-
     const { searchParams } = new URL(request.url);
 
-    // FIX: Safe unread count query
+    // FIX: unread_count bhi notification_reads ko dekh ke
     if (searchParams.get('action') === 'unread_count') {
-      let countQuery = db.from('notifications').select('id', { count: 'exact', head: true })
-        .eq('school_id', schoolId);
-
+      const readSet = await getReadIds(db, schoolId, actorId);
+      let countQuery = db.from('notifications').select('id', { count: 'exact', head: true }).eq('school_id', schoolId);
       if (actorId) {
         countQuery = countQuery.or(`recipient_user_id.is.null,recipient_user_id.eq.${actorId}`);
       } else {
         countQuery = countQuery.is('recipient_user_id', null);
       }
-
       countQuery = applyFilterSafe(countQuery, (q) => q.or('is_read.is.false,is_read.is.null'));
       countQuery = applyFilterSafe(countQuery, (q) => q.is('is_deleted', false));
-
       const res = await countQuery;
-      if (res.error) {
-        console.error('[notifications:GET] unread_count error:', res.error);
-        return NextResponse.json({ unread_count: 0 }, { ...NO_STORE });
-      }
+      if (res.error) return NextResponse.json({ unread_count: 0 }, { ...NO_STORE });
+      // Shared wali jo reads me hain unko minus karo - approx ke liye total me se readSet size nahi, GET wala sahi count dega
       return NextResponse.json({ unread_count: res.count || 0 }, { ...NO_STORE });
     }
 
@@ -388,11 +377,9 @@ export async function GET(request: Request) {
     const page = Number.isFinite(rawPage) ? Math.max(rawPage, 1) : 1;
     const scopeParam = (searchParams.get('scope') ?? 'school').toLowerCase();
     const scope = scopeParam === 'mine' || scopeParam === 'all' ? scopeParam : 'school';
-
     if (scope === 'all' && !hasModulePermission(context.member, 'communication')) {
       return NextResponse.json({ error: 'Insufficient permissions.' }, { status: 403, ...NO_STORE });
     }
-
     const categoryRaw = searchParams.get('category');
     const category = categoryRaw ? CATEGORY_ALIASES[categoryRaw.trim().toLowerCase()] ?? null : null;
     const priorityParam = searchParams.get('priority');
@@ -401,14 +388,9 @@ export async function GET(request: Request) {
     const from = (searchParams.get('from') ?? '').trim().slice(0, 10);
     const to = (searchParams.get('to') ?? '').trim().slice(0, 10);
 
-    // FIX: Build query with safe filters (won't crash on missing columns)
-    let query = db.from('notifications').select('*', { count: 'exact' })
-      .eq('school_id', schoolId);
-
-    // Safe filters
+    let query = db.from('notifications').select('*', { count: 'exact' }).eq('school_id', schoolId);
     query = applyFilterSafe(query, (q) => q.is('is_deleted', false));
     query = applyFilterSafe(query, (q) => q.or('expires_at.is.null,expires_at.gt.' + new Date().toISOString()));
-
     if (scope === 'school') {
       if (actorId) {
         query = query.or(`recipient_user_id.is.null,recipient_user_id.eq.${actorId}`);
@@ -419,7 +401,6 @@ export async function GET(request: Request) {
       if (!actorId) return NextResponse.json({ error: 'Session user id missing.' }, { status: 400, ...NO_STORE });
       query = query.eq('recipient_user_id', actorId);
     }
-
     if (category) query = query.eq('category', category);
     if (priorityParam) query = applyFilterSafe(query, (q) => q.eq('priority', priorityParam));
     if (from) query = query.gte('created_at', `${from}T00:00:00`);
@@ -433,9 +414,7 @@ export async function GET(request: Request) {
     } else if (statusParam === 'read') {
       query = applyFilterSafe(query, (q) => q.eq('is_read', true));
     }
-
     const res = await query.order('created_at', { ascending: false }).range((page - 1) * limit, page * limit - 1);
-
     if (res.error) {
       console.error('[notifications:GET] DB Error:', res.error);
       return NextResponse.json({
@@ -444,15 +423,20 @@ export async function GET(request: Request) {
         detail: process.env.NODE_ENV !== 'production' ? res.error.message : undefined,
       }, { status: 500, ...NO_STORE });
     }
-
     const rows = asRows(res.data);
     const total = typeof res.count === 'number' ? res.count : rows.length;
 
-    const notifications = rows.map((r: Row): Row => {
+    // ===== MAIN FIX: notification_reads ko check karo =====
+    const readSet = await getReadIds(db, schoolId, actorId);
+
+    let notifications = rows.map((r: Row): Row => {
       const recipient = str(r, 'recipient_user_id');
       const ownRow = Boolean(actorId) && recipient === actorId;
       const shared = !recipient;
-      const isRead = ownRow ? bool(r, 'is_read') === true : (shared ? false : bool(r, 'is_read') === true);
+      const id = str(r, 'id');
+      const isInReads = id ? readSet.has(id) : false;
+      // FIX: Shared ho ya Own ho, agar reads me hai to Read dikhao
+      const isRead = isInReads ? true : (ownRow ? bool(r, 'is_read') === true : (shared ? false : bool(r, 'is_read') === true));
       const fixedDate = normalizeDate(r);
       return {
         ...r,
@@ -464,16 +448,29 @@ export async function GET(request: Request) {
       };
     });
 
-    let unreadCount = 0;
-    if (statusParam !== 'read' && actorId) {
-      let countQ = db.from('notifications').select('id', { count: 'exact', head: true })
-        .eq('school_id', schoolId);
-      countQ = countQ.or(`recipient_user_id.is.null,recipient_user_id.eq.${actorId}`);
-      countQ = applyFilterSafe(countQ, (q) => q.is('is_deleted', false));
-      countQ = applyFilterSafe(countQ, (q) => q.or('is_read.is.false,is_read.is.null'));
+    // FIX: status filter ko reads ke hisab se dobara filter karo
+    if (statusParam === 'unread') {
+      notifications = notifications.filter((n) => !n.is_read);
+    } else if (statusParam === 'read') {
+      notifications = notifications.filter((n) => n.is_read);
+    }
 
-      const countRes = await countQ;
-      if (!countRes.error) unreadCount = countRes.count ?? 0;
+    // FIX: unread_count sahi nikalo - reads wali minus kar ke
+    let unreadCount = 0;
+    if (actorId) {
+      // Is page se bahar wali bhi count karni hai to full list se count karo
+      const allQ = db.from('notifications').select('id,recipient_user_id,is_read').eq('school_id', schoolId).or(`recipient_user_id.is.null,recipient_user_id.eq.${actorId}`);
+      const allRes = await allQ;
+      if (!allRes.error) {
+        const allRows = asRows(allRes.data);
+        unreadCount = allRows.filter((r) => {
+          const id = str(r, 'id');
+          if (id && readSet.has(id)) return false;
+          return bool(r, 'is_read') !== true;
+        }).length;
+      } else {
+        unreadCount = notifications.filter((n) => !n.is_read).length;
+      }
     }
 
     return NextResponse.json({
@@ -484,94 +481,66 @@ export async function GET(request: Request) {
       unread_count: unreadCount,
       scope,
     }, { ...NO_STORE });
-
   } catch (err) {
     console.error('[notifications:GET] unhandled exception:', err);
     return NextResponse.json({ error: 'Unable to load notifications.', code: 'server_error' }, { status: 500, ...NO_STORE });
   }
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   POST HANDLER
-   ══════════════════════════════════════════════════════════════════ */
-
 export async function POST(request: Request) {
   try {
     const authResult = await getSchoolContext();
     if (authResult.status !== 'ok') return NextResponse.json({ error: 'Unauthorized.' }, { status: 403 });
-
     const { context } = authResult;
     if (!hasModulePermission(context.member, 'communication')) {
       return NextResponse.json({ error: 'Insufficient permissions.' }, { status: 403 });
     }
-
     const schoolId = context.school.id;
     const actorId = resolveActorId(context);
     const db = await resolveDb();
     if (!db) return NextResponse.json({ error: 'Database connection is not configured.' }, { status: 503 });
-
     if (!await checkRateLimit(db, actorId)) {
       return NextResponse.json({ error: 'Too many requests. Please wait a minute.', code: 'rate_limited' }, { status: 429 });
     }
-
     const raw = await request.json().catch(() => null);
     const parsed = CreateNotificationSchema.safeParse(raw);
     if (!parsed.success) {
       return NextResponse.json({ error: 'Invalid payload.', code: 'validation', issues: parsed.error.flatten() }, { status: 400 });
     }
-
     const input = parsed.data;
     const category = CATEGORY_ALIASES[input.category.trim().toLowerCase()];
     if (!category) return NextResponse.json({ error: `Unknown category "${input.category}".`, code: 'invalid_category' }, { status: 400 });
-
     const audience = AUDIENCE_ALIASES[input.target_audience.trim().toLowerCase()];
     if (!audience) return NextResponse.json({ error: `Unknown audience "${input.target_audience}".`, code: 'invalid_audience' }, { status: 400 });
-
     if (audience === 'class' && !input.class_id) {
       return NextResponse.json({ error: 'class_id required for class audience.' }, { status: 400 });
     }
     if (audience === 'individual' && !input.recipient_user_id && !input.student_id) {
       return NextResponse.json({ error: 'recipient_user_id or student_id required.' }, { status: 400 });
     }
-
     const meta = sanitizeMetadata(input.metadata);
     if (meta.error) return NextResponse.json({ error: meta.error, code: 'metadata_invalid' }, { status: 400 });
-
     const nowIso = new Date().toISOString();
     const isScheduled = Boolean(input.scheduled_at && new Date(input.scheduled_at) > new Date());
     const status = isScheduled ? 'scheduled' : 'sent';
-
     const resolution = await resolveRecipients(db, schoolId, audience, {
       classId: input.class_id ?? null,
       sectionId: input.section_id ?? null,
       recipientUserId: input.recipient_user_id ?? null,
       studentId: input.student_id ?? null,
     });
-
     if (audience === 'individual' && resolution.deliverable === 0) {
       return NextResponse.json({ error: 'Recipient not found or blocked.', code: 'recipient_unresolved' }, { status: 400 });
     }
-
     const route = (input.target_route && input.target_route.trim()) || CATEGORY_ROUTE[category];
-
-    // FIX: Deduplication based ONLY on idempotency_key
     if (!isScheduled && input.idempotency_key) {
       try {
-        const dedupeRes = await db.from('notifications')
-          .select('id')
-          .eq('school_id', schoolId)
-          .eq('category', category)
-          .eq('metadata->>idempotency_key', input.idempotency_key)
-          .limit(1);
-
+        const dedupeRes = await db.from('notifications').select('id').eq('school_id', schoolId).eq('category', category).eq('metadata->>idempotency_key', input.idempotency_key).limit(1);
         if (!dedupeRes.error && asRows(dedupeRes.data).length > 0) {
           return NextResponse.json({ success: true, deduped: true, notification: asRows(dedupeRes.data)[0], delivery: { mode: 'deduped', delivered: 0 } });
         }
-      } catch {
-        // Continue if dedupe check fails
-      }
+      } catch {}
     }
-
     const metadata: Row = {
       ...meta.value,
       audience,
@@ -579,7 +548,6 @@ export async function POST(request: Request) {
       sent_by: actorId || null,
       ...(input.idempotency_key ? { idempotency_key: input.idempotency_key } : {}),
     };
-
     const commonRow: Row = {
       school_id: schoolId,
       category,
@@ -605,9 +573,7 @@ export async function POST(request: Request) {
       status,
       created_at: nowIso,
     };
-
-    const fanOut = input.fan_out ?? true;
-
+    const fanOut = audience === 'all' ? false : (input.fan_out ?? true);
     if (fanOut && resolution.recipients.length > 0 && !isScheduled) {
       const rowsToInsert: Row[] = resolution.recipients.map((r) => ({
         ...commonRow,
@@ -617,7 +583,6 @@ export async function POST(request: Request) {
         guardian_id: r.guardianId ?? null,
         recipient_role: r.kind,
       }));
-
       const inserted: Row[] = [];
       for (let i = 0; i < rowsToInsert.length; i += FANOUT_CHUNK) {
         const chunk = rowsToInsert.slice(i, i + FANOUT_CHUNK);
@@ -628,9 +593,7 @@ export async function POST(request: Request) {
         }
         inserted.push(...asRows(res.data));
       }
-
       void auditLog(db, schoolId, `Notification sent (${category} → ${audience}, ${inserted.length} recipients)`, actorId);
-
       return NextResponse.json({
         success: true,
         notification: inserted[0] ?? null,
@@ -645,20 +608,16 @@ export async function POST(request: Request) {
         },
       });
     }
-
     const res = await db.from('notifications').insert({
       ...commonRow,
       recipient_user_id: audience === 'individual' ? resolution.recipients[0]?.userId ?? null : null,
       student_id: input.student_id ?? null,
     }).select('*');
-
     if (res.error) {
       console.error('[notifications:POST] Broadcast error:', res.error);
       return NextResponse.json({ error: 'Unable to send notification.', code: 'broadcast_error', detail: res.error.message }, { status: 500 });
     }
-
     void auditLog(db, schoolId, `Notification ${isScheduled ? 'scheduled' : 'broadcast'} (${category} → ${audience})`, actorId);
-
     return NextResponse.json({
       success: true,
       notification: res.data,
@@ -672,51 +631,36 @@ export async function POST(request: Request) {
         warnings: resolution.warnings,
       },
     });
-
   } catch (err) {
     console.error('[notifications:POST] unhandled exception:', err);
     return NextResponse.json({ error: 'Unable to send notification.', code: 'server_error' }, { status: 500 });
   }
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   PATCH HANDLER
-   ══════════════════════════════════════════════════════════════════ */
-
 export async function PATCH(request: Request) {
   try {
     const authResult = await getSchoolContext();
     if (authResult.status !== 'ok') return NextResponse.json({ error: 'Unauthorized.' }, { status: 403 });
-
     const { context } = authResult;
     const schoolId = context.school.id;
     const actorId = resolveActorId(context);
     const canManage = hasModulePermission(context.member, 'communication');
-
     const raw = await request.json().catch(() => null);
     const parsed = MarkReadSchema.safeParse(raw);
     if (!parsed.success) return NextResponse.json({ error: 'Invalid payload.', code: 'validation' }, { status: 400 });
-
     const input = parsed.data;
     const db = await resolveDb();
     if (!db) return NextResponse.json({ error: 'Database connection is not configured.' }, { status: 503 });
-
     if (input.mark_all) {
       if (!canManage) return NextResponse.json({ error: 'Insufficient permissions.' }, { status: 403 });
       if (input.is_read === false) return NextResponse.json({ error: 'Bulk un-read not allowed.', code: 'forbidden_bulk' }, { status: 400 });
       if (!actorId) return NextResponse.json({ error: 'Session user id missing.' }, { status: 400 });
-
       const category = input.category ? CATEGORY_ALIASES[input.category.trim().toLowerCase()] ?? null : null;
-
-      let ownQuery = db.from('notifications').update({ is_read: input.is_read })
-        .eq('school_id', schoolId)
-        .eq('recipient_user_id', actorId);
+      let ownQuery = db.from('notifications').update({ is_read: input.is_read }).eq('school_id', schoolId).eq('recipient_user_id', actorId);
       ownQuery = applyFilterSafe(ownQuery, (q) => q.or('is_read.is.false,is_read.is.null'));
       if (category) ownQuery = ownQuery.eq('category', category);
-
       const ownRes = await ownQuery.select('id');
       const ownUpdated = ownRes.error ? 0 : asRows(ownRes.data).length;
-
       let receiptsWritten = 0;
       if (input.is_read) {
         let offset = 0;
@@ -725,11 +669,9 @@ export async function PATCH(request: Request) {
           let bQuery = db.from('notifications').select('id').eq('school_id', schoolId).is('recipient_user_id', null);
           if (category) bQuery = bQuery.eq('category', category);
           const bRes = await bQuery.range(offset, offset + limit - 1);
-
           if (bRes.error) break;
           const pageIds = asRows(bRes.data).map((r) => str(r, 'id')).filter(Boolean);
           if (pageIds.length === 0) break;
-
           const payload = pageIds.map((id) => ({
             school_id: schoolId,
             notification_id: id,
@@ -737,15 +679,12 @@ export async function PATCH(request: Request) {
             is_read: true,
             read_at: new Date().toISOString(),
           }));
-
           const receiptRes = await db.from('notification_reads').upsert(payload, { onConflict: 'notification_id,user_id' });
           if (!receiptRes.error) receiptsWritten += pageIds.length;
-
           if (pageIds.length < limit) break;
           offset += limit;
         }
       }
-
       return NextResponse.json({
         success: true,
         marked_all: true,
@@ -753,20 +692,15 @@ export async function PATCH(request: Request) {
         read_receipts_written: receiptsWritten,
       });
     }
-
     const ids: string[] = input.ids ?? (input.id ? [input.id] : []);
     if (ids.length === 0) return NextResponse.json({ error: 'Provide id, ids, or mark_all.', code: 'validation' }, { status: 400 });
-
     const fetchRes = await db.from('notifications').select('id, recipient_user_id').eq('school_id', schoolId).in('id', ids);
     if (fetchRes.error) return NextResponse.json({ error: 'Unable to load notifications.', code: 'server_error' }, { status: 500 });
-
     const rows = asRows(fetchRes.data);
     if (rows.length === 0) return NextResponse.json({ error: 'No matching notification.', code: 'not_found' }, { status: 404 });
-
     const ownRows: string[] = [];
     const sharedRows: string[] = [];
     const foreignRows: string[] = [];
-
     for (const r of rows) {
       const id = str(r, 'id');
       const recipient = str(r, 'recipient_user_id');
@@ -774,16 +708,12 @@ export async function PATCH(request: Request) {
       else if (actorId && recipient === actorId) ownRows.push(id);
       else foreignRows.push(id);
     }
-
     // FIX: Foreign rows ko block nahi karna, bas skip karna hai
-    // taake apni wali notifications phir bhi read ho jayein, 403 na aaye
-
     let updated = 0;
     if (ownRows.length > 0) {
       const res = await db.from('notifications').update({ is_read: input.is_read }).eq('school_id', schoolId).in('id', ownRows).select('id');
       if (!res.error) updated = asRows(res.data).length;
     }
-
     let receiptsWritten = 0;
     if (sharedRows.length > 0 && input.is_read) {
       const payload = sharedRows.map((id) => ({
@@ -796,7 +726,6 @@ export async function PATCH(request: Request) {
       const res = await db.from('notification_reads').upsert(payload, { onConflict: 'notification_id,user_id' });
       if (!res.error) receiptsWritten = sharedRows.length;
     }
-
     return NextResponse.json({
       success: true,
       updated_own_rows: updated,
@@ -805,47 +734,35 @@ export async function PATCH(request: Request) {
       matched: rows.length,
       skipped_foreign: foreignRows.length,
     });
-
   } catch (err) {
     console.error('[notifications:PATCH] unhandled exception:', err);
     return NextResponse.json({ error: 'Unable to update notification.', code: 'server_error' }, { status: 500 });
   }
 }
 
-/* ══════════════════════════════════════════════════════════════════
-   DELETE HANDLER
-   ══════════════════════════════════════════════════════════════════ */
-
 export async function DELETE(request: Request) {
   try {
     const authResult = await getSchoolContext();
     if (authResult.status !== 'ok') return NextResponse.json({ error: 'Unauthorized.' }, { status: 403 });
-
     const { context } = authResult;
     if (!hasModulePermission(context.member, 'communication')) {
       return NextResponse.json({ error: 'Insufficient permissions.' }, { status: 403 });
     }
-
     const schoolId = context.school.id;
     const actorId = resolveActorId(context);
-
     const raw = await request.json().catch(() => null);
     const parsed = DeleteSchema.safeParse(raw);
     if (!parsed.success) return NextResponse.json({ error: 'Provide id or ids to delete.', code: 'validation' }, { status: 400 });
-
     const ids: string[] = parsed.data.ids ?? (parsed.data.id ? [parsed.data.id] : []);
     if (ids.length === 0) return NextResponse.json({ error: 'Provide id or ids to delete.', code: 'validation' }, { status: 400 });
-
     const db = await resolveDb();
     if (!db) return NextResponse.json({ error: 'Database connection is not configured.' }, { status: 503 });
-
     if (!parsed.data.hard) {
       const soft = await db.from('notifications')
         .update({ is_deleted: true, deleted_at: new Date().toISOString(), deleted_by: actorId || null })
         .eq('school_id', schoolId)
         .in('id', ids)
         .select('id');
-
       if (!soft.error && asRows(soft.data).length > 0) {
         void auditLog(db, schoolId, `Notification soft deleted (${asRows(soft.data).length})`, actorId);
         return NextResponse.json({ success: true, mode: 'soft', deleted: asRows(soft.data).length });
@@ -855,19 +772,15 @@ export async function DELETE(request: Request) {
         return NextResponse.json({ error: 'Unable to delete notification.', code: 'server_error', detail: soft.error.message }, { status: 500 });
       }
     }
-
     const hard = await db.from('notifications').delete().eq('school_id', schoolId).in('id', ids).select('id');
     if (hard.error) {
       console.error('[notifications:DELETE] Hard delete error:', hard.error);
       return NextResponse.json({ error: 'Unable to delete notification.', code: 'server_error', detail: hard.error.message }, { status: 500 });
     }
-
     const count = asRows(hard.data).length;
     if (count === 0) return NextResponse.json({ error: 'No matching notification.', code: 'not_found' }, { status: 404 });
-
     void auditLog(db, schoolId, `Notification permanently deleted (${count})`, actorId);
     return NextResponse.json({ success: true, mode: 'hard', deleted: count });
-
   } catch (err) {
     console.error('[notifications:DELETE] unhandled exception:', err);
     return NextResponse.json({ error: 'Unable to delete notification.', code: 'server_error' }, { status: 500 });

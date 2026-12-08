@@ -319,7 +319,7 @@ export default function NotificationsPage() {
       const params = new URLSearchParams({
         limit: String(pageSize),
         page: String(page),
-        scope: 'all',
+        scope: 'school',
       });
       if (categoryFilter !== 'all') params.set('category', categoryFilter);
       if (priorityFilter !== 'all') params.set('priority', priorityFilter);
@@ -419,7 +419,9 @@ export default function NotificationsPage() {
       toast({ title: 'Update failed', description: err.error, variant: 'error' });
       setRows((prev) => prev.map((r) => (r.id === id ? { ...r, is_read: false } : r)));
     } else {
-      setUnreadCount((c) => Math.max(0, c - 1));
+      // FIX: Server se dobara fresh data lo, taake Refresh pe wapas na aaye
+      await loadData();
+      await loadUnreadCount();
     }
   };
 
@@ -1091,7 +1093,7 @@ export default function NotificationsPage() {
               placeholder="https://... (PDF, Image, or Document URL)"
               value={form.attachment_url}
               onChange={(e) => setForm({ ...form, attachment_url: e.target.value })}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
+              className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
             />
             {form.attachment_url && (
               <select
